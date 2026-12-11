@@ -13,12 +13,16 @@
   DISCA para fora, para uma PONTE que so repassa bytes. Quem manda as
   regras e este script Lua, nao a ponte.
 
-  v2.5 - ARQUIVO UNICO: o codigo da ponte (Python, ~13 KB) vem DENTRO
+  v2.6 - ARQUIVO UNICO: o codigo da ponte (Python, ~13 KB) vem DENTRO
   deste script. Voce nao baixa nem leva nenhum outro arquivo: o botao
   "Copiar pacote para IA" entrega a ponte pronta para a IA subir do
   lado dela, e o celular so precisa deste script (e da Tailscale, se
   for usar). Uma copia da ponte tambem e gravada em
   mcp_painel/PONTE_MCP.py, caso queira roda-la no Termux.
+
+  v2.6: antes de conectar, o painel confere o /health da ponte (com tempo
+  limite). Com a ponte compacta vai direto ao polling HTTP (sem tentar
+  WebSocket) e, se nao alcancar a ponte, avisa na hora com a URL que falhou.
 
   USO RAPIDO (detalhes na aba Instrucoes do painel):
    1) Delta: execute este arquivo, SEGURE o botao "MCP" (0,3s), crie a
@@ -682,12 +686,13 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "min-1.1"
+VERSION = "min-1.2"
 MAX_BODY = 8 * 1024 * 1024
 TTL = 180.0
 
@@ -1066,7 +1071,18 @@ def main():
     try:
         srv = Server((a.host, a.port), a.token, a.timeout, a.ts_socket)
     except OSError as e:
-        log("nao abriu %s:%d -> %s (porta em uso? tente --port)" % (a.host, a.port, e))
+        log("nao abriu %s:%d -> %s" % (a.host, a.port, e))
+        info = None
+        try:
+            op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with op.open("http://127.0.0.1:%d/health" % a.port, timeout=2) as r:
+                info = json.loads(r.read().decode("utf-8", "replace"))
+        except Exception:
+            info = None
+        if isinstance(info, dict) and info.get("ponte") == "PONTE_MCP.py":
+            log("ja existe uma ponte (versao %s) rodando nesta porta. Encerre-a com:  pkill -f PONTE_MCP.py  e rode de novo." % info.get("versao"))
+        else:
+            log("a porta pode estar em uso por outro programa: tente --port com outro numero.")
         return 2
     log("ponte no ar em %s:%d (v%s)" % (a.host, a.port, VERSION))
     for ip in srv.ips:
@@ -3032,10 +3048,14 @@ local function buildAiPackage()
     add("celular so disca ate ela. Nada extra roda no celular.")
     add("")
     add("PASSO 1 - suba a ponte no seu ambiente (Python 3, so biblioteca padrao):")
-    add("  a) salve o codigo da secao CODIGO DA PONTE (no fim deste texto) como PONTE_MCP.py")
-    add("  b) rode em segundo plano:")
+    local ver = BRIDGE_SRC:match('VERSION = "([^"]+)"') or "?"
+    add("  a) se ja houver uma ponte rodando, encerre-a primeiro:  pkill -f PONTE_MCP.py")
+    add("  b) salve o codigo da secao CODIGO DA PONTE (no fim deste texto) como PONTE_MCP.py")
+    add("  c) rode em segundo plano:")
     add("       nohup python3 PONTE_MCP.py --token " .. senha .. " --port " .. port .. " > ponte.log 2>&1 &")
-    add("  c) confira:  curl -s http://127.0.0.1:" .. port .. "/health   (deve trazer \"ok\":true)")
+    add("  d) confira:  curl -s http://127.0.0.1:" .. port .. "/health")
+    add("     deve trazer \"ok\":true e \"versao\":\"" .. ver .. "\". Se a versao for outra, a ponte antiga")
+    add("     ainda esta rodando: repita o passo a) e confira de novo.")
     add("")
     if remote then
         add("PASSO 2 - o painel ja esta configurado para discar em " .. (base and base.http or hp) .. ".")
@@ -3467,4 +3487,4 @@ task.spawn(function()
     end
 end)
 
-log("Painel MCP carregado. Configure a URL, a senha e clique em Salvar.")
+log("Painel MCP v2.6 carregado. Configure a URL, a senha e clique em Salvar.")
