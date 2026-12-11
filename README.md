@@ -2914,7 +2914,7 @@ refreshUI = function()
         .. ((CFG.lan_only and CFG.tailscale) and "+" or "")
         .. (CFG.tailscale and "Tailscale" or "")
     if secNow == "" then secNow = "publico (so senha)" end
-    statusBox.Text = "Ponte: " .. tostring(STATE.link)
+    statusBox.Text = "Ponte: " .. tostring(STATE.link) .. " @ " .. tostring(effectiveUrl())
         .. "   |   Seguranca: " .. secNow
         .. "   |   IAs: " .. tostring(activeCount()) .. "/" .. tostring(CFG.max_ais)
         .. "   |   Blacklist: " .. tostring(#STATE.blacklist)
@@ -3080,6 +3080,7 @@ local function buildAiPackage()
     add("  \"painel\": null = o celular ainda nao chegou. O campo \"veredito\" do /health e o ponte.log dizem")
     add("  por que (nenhum /hello = o celular nao alcanca a URL; senha diferente; painel sumiu). Repasse o")
     add("  veredito ao dono e confira a URL/porta que voce informou e se o Tailscale ou o tunel esta de pe.")
+    add("  Peca ao dono: no painel, aba Configuracoes, botao \"Testar conexao\" copia um DIAGNOSTICO; ele cola aqui.")
     add("")
     add("PASSO 4 - fale MCP (JSON-RPC 2.0 por HTTP POST, sem SSE):")
     add("  URL:    http://127.0.0.1:" .. port .. "/mcp")
@@ -3285,36 +3286,80 @@ testBtn.Activated:Connect(function()
     local old = testBtn.Text
     testBtn.Text = "Testando..."
     task.spawn(function()
-        local ok, res = pcall(requestFn, {
-            Url = base.http .. "/health",
-            Method = "GET",
-            Headers = { Accept = "application/json" },
-        })
-        local code, body = 0, ""
-        if ok and type(res) == "table" then
-            code = tonumber(res.StatusCode or res.status or res.Status or 0) or 0
-            body = tostring(res.Body or res.body or "")
+        -- request() sem tempo limite trava em endereco que nao responde: limite de 8 s
+        local box = { done = false }
+        local t0 = os.clock()
+        task.spawn(function()
+            local ok, res = pcall(requestFn, {
+                Url = base.http .. "/health",
+                Method = "GET",
+                Headers = { Accept = "application/json" },
+            })
+            box.ok, box.res, box.done = ok, res, true
+        end)
+        while not box.done and (os.clock() - t0) < 8 do task.wait(0.1) end
+        local ms = math.floor((os.clock() - t0) * 1000)
+        local code, body, errText = 0, "", nil
+        if not box.done then
+            errText = "sem resposta em 8 s"
+        elseif not box.ok then
+            errText = tostring(box.res)
+        elseif type(box.res) == "table" then
+            code = tonumber(box.res.StatusCode or box.res.status or box.res.Status or 0) or 0
+            body = tostring(box.res.Body or box.res.body or "")
         end
+        local info
         if code == 200 then
             local okj, data = pcall(HttpService.JSONDecode, HttpService, body)
             if okj and type(data) == "table" then
+                info = data
                 if type(data.ips) == "table" then STATE.hostIps = data.ips end
                 if type(data.host_ip) == "string" and data.host_ip ~= "" then
                     STATE.hostIp = data.host_ip
                 end
                 refreshUI()
             end
-            local waiting = body:find('"aguardando_painel":true', 1, true) ~= nil
-                or body:find('"aguardando_painel": true', 1, true) ~= nil
-            if waiting then
-                toast("Ponte OK, mas o painel ainda nao conectou. Veja o LINK.")
+        end
+        local short
+        if code == 200 then
+            local ver = info and tostring(info.versao or "?") or "?"
+            if info and info.painel ~= nil then
+                short = "Ponte OK (" .. ver .. ") e painel conectado. Pode usar a IA."
             else
-                toast("Ponte OK e painel conectado. Pode usar a IA.")
+                short = "Ponte OK (" .. ver .. "), mas o painel ainda nao conectou. Arme o servidor e veja o LINK."
+                if info and info.veredito then short = short .. " " .. tostring(info.veredito) end
             end
         elseif code == 0 then
-            toast("Nao alcancei a ponte em " .. base.http .. ". Se for 127.0.0.1, nao ha ponte neste aparelho: use a URL que a IA mandar.")
+            short = "Nao alcancei a ponte em " .. base.http .. " (" .. tostring(errText)
+                .. "). Se for 127.0.0.1, nao ha ponte neste aparelho: use a URL que a IA mandar."
         else
-            toast("A ponte respondeu HTTP " .. tostring(code) .. ".")
+            short = "A ponte respondeu HTTP " .. tostring(code) .. ". Esse endereco nao parece ser a ponte MCP."
+        end
+        -- relatorio completo, copiado para colar no chat
+        local L = {}
+        local function add(line) L[#L + 1] = line end
+        add("DIAGNOSTICO DO PAINEL MCP (v2.6)")
+        add("Resultado: " .. short)
+        add("URL usada: " .. base.http)
+        add("Senha definida: " .. (CFG.password ~= "" and "sim" or "NAO"))
+        add("Armado: " .. (STATE.armed and "sim" or "NAO") .. "   LINK: " .. tostring(STATE.link))
+        add(string.format("Executor: request=%s websocket=%s clipboard=%s writefile=%s",
+            tostring(requestFn ~= nil), tostring(wsConnect ~= nil), tostring(setclipboard ~= nil), tostring(writefile ~= nil)))
+        if code ~= 0 then
+            add(string.format("GET /health -> HTTP %d em %d ms", code, ms))
+            add("Corpo: " .. body:sub(1, 400))
+        else
+            add(string.format("GET /health -> FALHOU em %d ms: %s", ms, tostring(errText)))
+        end
+        add("Ultimos eventos:")
+        for i = math.max(1, #STATE.logs - 7), #STATE.logs do add("  " .. tostring(STATE.logs[i])) end
+        local report = table.concat(L, "\n")
+        local copied = writeClipboard(report)
+        if copied then
+            toast(short .. "  [Diagnostico copiado: cole no chat]")
+        else
+            toast(short)
+            pcall(openClipWindow, report)
         end
         testBtn.Text = old
     end)
@@ -3488,3 +3533,6 @@ task.spawn(function()
 end)
 
 log("Painel MCP v2.6 carregado. Configure a URL, a senha e clique em Salvar.")
+task.delay(1, function()
+    pcall(toast, "Painel MCP v2.6. Cole no campo URL o endereco que a IA mandou (127.0.0.1 so vale se a ponte roda neste aparelho), salve e arme.")
+end)
