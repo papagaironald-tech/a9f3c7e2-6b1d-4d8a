@@ -687,7 +687,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "min-1.0"
+VERSION = "min-1.1"
 MAX_BODY = 8 * 1024 * 1024
 TTL = 180.0
 
@@ -808,6 +808,10 @@ class Server(ThreadingHTTPServer):
         self.ext = 0
         self.last_ext = None
         self._seen = {}
+        self.hello_ok = 0
+        self.hello_negado = 0
+        self.ultimo_hello = None    # (ip, quando)
+        self.ultimo_painel = None   # (nome, quando)
 
     def get_request(self):
         conn, addr = super().get_request()
@@ -827,6 +831,26 @@ class Server(ThreadingHTTPServer):
                 self.clients.pop(cid, None)
         live.sort(key=lambda c: c.last, reverse=True)
         return live[0] if live else None
+
+    def verdict(self):
+        """Diz por que o painel ainda nao esta conectado. -> (nivel, texto)."""
+        c = self.active()
+        if c is not None:
+            return "OK", "painel conectado (%s)." % c.name
+        up = now() - self.started
+        if self.hello_ok == 0 and self.hello_negado == 0:
+            if up < 15:
+                return "INFO", "ponte no ar; aguardando o painel do celular."
+            return "AVISO", ("nenhum painel chegou ate esta ponte (/hello recebidos: 0). O celular nao esta "
+                             "alcancando este endereco. No celular: a URL do painel deve ser a que a IA informou "
+                             "(nunca 127.0.0.1), o servidor precisa estar ARMADO (LINK) e o endereco precisa ser "
+                             "alcancavel de fora (Tailscale, tunel ou porta publicada).")
+        if self.hello_ok == 0:
+            return "AVISO", ("o celular chegou, mas a SENHA do painel e diferente da desta ponte (%d recusas)."
+                             % self.hello_negado)
+        ago = round(now() - self.ultimo_painel[1]) if self.ultimo_painel else -1
+        return "AVISO", ("o painel conectou antes (visto ha %ds) e parou de falar: confira o LINK no celular "
+                         "(Delta fechado, rede ou Tailscale)." % ago)
 
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
@@ -915,6 +939,11 @@ class H(BaseHTTPRequestHandler):
                 "ips": s.ips, "porta": s.server_address[1], "uptime": round(now() - s.started),
                 "conexoes_externas": s.ext,
                 "ultimo_externo": ({"ip": s.last_ext[0], "ha_s": round(now() - s.last_ext[1])} if s.last_ext else None),
+                "hellos_ok": s.hello_ok,
+                "hellos_recusados": s.hello_negado,
+                "ultimo_hello": ({"ip": s.ultimo_hello[0], "ha_s": round(now() - s.ultimo_hello[1])} if s.ultimo_hello else None),
+                "ultimo_painel": ({"nome": s.ultimo_painel[0], "ha_s": round(now() - s.ultimo_painel[1])} if s.ultimo_painel else None),
+                "veredito": "%s: %s" % s.verdict(),
             })
         if u.path == "/next":
             q = parse_qs(u.query)
@@ -926,6 +955,7 @@ class H(BaseHTTPRequestHandler):
             except ValueError:
                 w = 10.0
             c.last = now()
+            s.ultimo_painel = (c.name, now())
             p = c.pull(w)
             if p is None:
                 self.send_response(204)
@@ -949,13 +979,18 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 return self._send(400, {"error": "json invalido"})
             if not isinstance(d, dict) or d.get("token") != s.token:
-                log("hello recusado de", cip(self.client_address), "(senha diferente)")
+                s.hello_negado += 1
+                s.ultimo_hello = (self._peer(), now())
+                log("hello recusado de", self._peer(), "(senha diferente)")
                 return self._send(403, {"error": "senha da ponte invalida"})
             info = d.get("client") if isinstance(d.get("client"), dict) else {}
             c = Client(str(info.get("user") or "painel")[:40], cip(self.client_address))
             with s.lock:
                 s.clients[c.id] = c
-            log("painel conectado:", c.name, c.peer)
+            s.hello_ok += 1
+            s.ultimo_hello = (self._peer(), now())
+            s.ultimo_painel = (c.name, now())
+            log("painel conectado:", c.name, self._peer())
             return self._send(200, {"id": c.id, "clientId": c.id, "hostIp": (s.ips or ["127.0.0.1"])[0], "ips": s.ips})
         if path == "/send":
             try:
@@ -985,8 +1020,10 @@ class H(BaseHTTPRequestHandler):
             if c is None:
                 if mid is None:
                     return self._send(202, {"ok": True})
+                nivel, texto = s.verdict()
+                log("MCP 503 para", self._peer(), "->", texto)
                 return self._send(503, {"jsonrpc": "2.0", "id": mid, "error": {
-                    "code": -32000, "message": "painel MCP offline: arme o servidor no Delta e confira o LINK"}})
+                    "code": -32000, "message": "painel MCP offline: %s (arme o servidor no Delta e confira o LINK)" % texto}})
             eid = uuid.uuid4().hex
             env = {"type": "request", "id": eid, "peer": self._peer(), "token": self._token(),
                    "name": (self.headers.get("X-Client-Name") or self.headers.get("User-Agent") or "IA")[:40],
@@ -1037,7 +1074,16 @@ def main():
     if not srv.ips:
         log("  nenhum IP de rede achado: informe o endereco que o celular alcanca")
     log("  IA (mesma maquina): POST http://127.0.0.1:%d/mcp  Authorization: Bearer <senha>" % a.port)
-    log("  teste: curl -s http://127.0.0.1:%d/health" % a.port)
+    log("  teste: curl -s http://127.0.0.1:%d/health   (campo veredito explica o que falta)" % a.port)
+
+    def watcher():
+        while True:
+            time.sleep(60)
+            if srv.active() is None:
+                n, t = srv.verdict()
+                log("aguardando o painel ha %ds -> %s: %s" % (round(now() - srv.started), n, t))
+
+    threading.Thread(target=watcher, daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -1677,7 +1723,11 @@ startPolling = function(gen)
                 fails = fails + 1
                 local delay = backoffDelay(fails)
                 STATE.link = "offline"
-                log(string.format("Ponte offline em %s (%s). Tentando em %.0fs.", base.http, tostring(herr or code), delay))
+                local why = tostring(herr or code)
+                if code ~= 0 and not herr then
+                    why = "HTTP " .. tostring(code) .. " " .. ((tostring(body or ""):sub(1, 60)):gsub("%s+", " "))
+                end
+                log(string.format("Ponte offline em %s (%s). Tentando em %.0fs.", base.http, why, delay))
                 if fails == 1 and STATE.warned ~= gen then
                     STATE.warned = gen
                     pcall(toast, "Nao alcancei a ponte em " .. base.http .. ". Confira a URL que a IA mandou e se a ponte esta rodando.")
@@ -1737,23 +1787,37 @@ startServer = function()
     log("Armando servidor em " .. effectiveUrl())
     local gen = STATE.gen
     task.spawn(function()
-        -- Aviso cedo: em 127.0.0.1 so existe ponte se algo roda NESTE aparelho.
+        -- Pre-checagem com tempo limite: wsConnect nao tem timeout e pode travar por
+        -- minutos num endereco que nao responde, sem nenhuma mensagem. O /health ou
+        -- responde logo ou falha logo, e diz se a ponte e a compacta (so HTTP).
+        local reachable, pollingOnly = true, false
         if requestFn then
             local pb = parseBase(effectiveUrl())
-            local phost = pb and (pb.hostport:match("^([^:]+)") or "") or ""
-            if phost == "127.0.0.1" or phost == "localhost" then
-                local pr = httpJson("GET", pb.http .. "/health", nil, 5)
-                local pcode = resStatus(pr)
-                if STATE.gen == gen and STATE.armed and pcode ~= 200 then
+            if pb then
+                local pr, perr = httpJson("GET", pb.http .. "/health", nil, 6)
+                local pcode, pbody = resStatus(pr)
+                if STATE.gen ~= gen or not STATE.armed then return end
+                if pcode == 200 then
+                    local okj, hd = pcall(HttpService.JSONDecode, HttpService, tostring(pbody or ""))
+                    if okj and type(hd) == "table" and tostring(hd.versao or ""):sub(1, 4) == "min-" then
+                        pollingOnly = true
+                    end
+                else
+                    reachable = false
                     STATE.warned = gen
-                    log("Nada respondeu em " .. pb.http .. ": nao ha ponte rodando neste aparelho.")
-                    pcall(toast, "Nenhuma ponte em 127.0.0.1. Copie o pacote para a IA e use a URL que ela mandar.")
+                    local phost = pb.hostport:match("^([^:]+)") or ""
+                    if phost == "127.0.0.1" or phost == "localhost" then
+                        log("Nada respondeu em " .. pb.http .. ": nao ha ponte rodando neste aparelho.")
+                        pcall(toast, "Nenhuma ponte em 127.0.0.1. Copie o pacote para a IA e use a URL que ela mandar.")
+                    else
+                        log("Nao alcancei a ponte em " .. pb.http .. " (" .. tostring(perr or pcode) .. ").")
+                        pcall(toast, "Nao alcancei a ponte em " .. pb.http .. ". Confira a URL que a IA mandou e se a ponte esta rodando.")
+                    end
                 end
             end
         end
-        if STATE.gen ~= gen or not STATE.armed then return end
         local ok = false
-        if wsConnect then
+        if wsConnect and reachable and not pollingOnly then
             local good, err = startWebSocket(gen)
             if good then
                 ok = true
@@ -2601,7 +2665,8 @@ regra fica na ponte; quem decide e este Lua.
     Se /health nao abrir, o problema e rede/firewall, nao o Lua.
   - A ponte imprime as URLs que o celular pode usar. Teste de outro
     aparelho:  curl http://IP-DA-PONTE:8765/health  ("painel" traz o
-    nome do jogador quando este script esta conectado).
+    nome do jogador quando este script esta conectado; o campo
+    "veredito" explica o que falta quando ele esta null).
   - Tailscale: os dois aparelhos precisam estar na MESMA tailnet; desligue
     "Shields up" / "Bloquear conexoes de entrada" no Android; confira se a
     ACL da tailnet permite a porta 8765. Use o IP 100.x, nunca 127.0.0.1
@@ -2992,8 +3057,9 @@ local function buildAiPackage()
     add("")
     add("PASSO 3 - confirme que o celular conectou (depois que eu armar):")
     add("  curl -s http://127.0.0.1:" .. port .. "/health   -> \"painel\" deve trazer o nome do jogador.")
-    add("  \"painel\": null = o celular ainda nao chegou. Veja ponte.log (ha linha 'conexao recebida'?),")
-    add("  a URL/porta que voce me passou e se o Tailscale ou o tunel esta de pe. Me conte o que viu.")
+    add("  \"painel\": null = o celular ainda nao chegou. O campo \"veredito\" do /health e o ponte.log dizem")
+    add("  por que (nenhum /hello = o celular nao alcanca a URL; senha diferente; painel sumiu). Repasse o")
+    add("  veredito ao dono e confira a URL/porta que voce informou e se o Tailscale ou o tunel esta de pe.")
     add("")
     add("PASSO 4 - fale MCP (JSON-RPC 2.0 por HTTP POST, sem SSE):")
     add("  URL:    http://127.0.0.1:" .. port .. "/mcp")
