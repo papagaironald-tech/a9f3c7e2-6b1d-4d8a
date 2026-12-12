@@ -24,6 +24,12 @@
   limite). Com a ponte compacta vai direto ao polling HTTP (sem tentar
   WebSocket) e, se nao alcancar a ponte, avisa na hora com a URL que falhou.
 
+  v2.7: erros e incompatibilidades viram uma notificacao no topo (10 s) com
+  os botoes Fechar e Copiar log; o log traz executor, capacidades, config,
+  estado e eventos, e tambem e salvo em mcp_painel/ultimo_erro.txt. O botao
+  Copiar pacote confirma a copia, tenta de novo e cai para uma janela de
+  texto. Todos os botoes sao protegidos contra erro silencioso.
+
   USO RAPIDO (detalhes na aba Instrucoes do painel):
    1) Delta: execute este arquivo, SEGURE o botao "MCP" (0,3s), crie a
       senha e toque em "Copiar pacote para IA". Cole na IA.
@@ -126,6 +132,53 @@ local function log(msg)
     STATE.logs[#STATE.logs + 1] = line
     if #STATE.logs > 120 then table.remove(STATE.logs, 1) end
     pcall(print, "[MCP] " .. tostring(msg))
+end
+
+-- ================= DIAGNOSTICO E ERROS (v2.7) =================
+-- Um unico local (limite de 200 por funcao): tudo fica dentro da tabela DIAG.
+-- DIAG.report registra o erro, mostra a notificacao no topo (com botoes Fechar e
+-- Copiar log) e grava mcp_painel/ultimo_erro.txt. DIAG.safe embrulha uma funcao:
+-- se ela levantar erro, o erro vira relatorio em vez de sumir em silencio.
+local DIAG = { errors = {}, queue = {}, lastReport = "", version = "2.7" }
+
+function DIAG.trace(e)
+    local tb = ""
+    pcall(function() tb = debug.traceback("", 2) end)
+    return tostring(e) .. "\n" .. tb
+end
+
+-- level: "erro" (padrao) ou "aviso". short: texto curto para a notificacao.
+function DIAG.report(title, detail, level, short)
+    local d = tostring(detail or "")
+    local entry = {
+        t = nowStr(),
+        title = tostring(title or "Erro"),
+        detail = d,
+        level = level or "erro",
+        short = short or (d:gsub("\r", ""):match("^[^\n]*") or ""),
+    }
+    DIAG.errors[#DIAG.errors + 1] = entry
+    if #DIAG.errors > 40 then table.remove(DIAG.errors, 1) end
+    pcall(log, (entry.level == "aviso" and "[AVISO] " or "[ERRO] ") .. entry.title .. ": " .. d:sub(1, 300):gsub("\n", " | "))
+    if DIAG.show then
+        local ok, why = pcall(DIAG.show, entry)
+        if not ok then pcall(print, "[MCP] falha ao mostrar o erro: " .. tostring(why)) end
+    else
+        DIAG.queue[#DIAG.queue + 1] = entry
+    end
+    if DIAG.save then pcall(DIAG.save) end
+end
+
+function DIAG.safe(nome, fn)
+    return function(...)
+        local args = table.pack(...)
+        local res = table.pack(xpcall(function() return fn(table.unpack(args, 1, args.n)) end, DIAG.trace))
+        if not res[1] then
+            DIAG.report("Erro em " .. tostring(nome), res[2])
+            return nil
+        end
+        return table.unpack(res, 2, res.n)
+    end
 end
 
 local function ensureDir()
@@ -522,19 +575,46 @@ local function runLua(code)
     local fn, err = loadstr(code, "mcp_run")
     if not fn then return { ok = false, error = tostring(err) } end
     local logs = {}
-    local oldPrint = print
     local function capture(...)
+        local first = ...
+        if type(first) == "string" and first:sub(1, 5) == "[MCP]" then return end   -- logs do proprio painel nao entram na saida da IA
         local parts = {}
         for i = 1, select("#", ...) do parts[#parts + 1] = tostring(select(i, ...)) end
         logs[#logs + 1] = table.concat(parts, " ")
         if #logs > 200 then table.remove(logs, 1) end
     end
-    local hooked = pcall(function() print = capture end)
+    -- Gancho do print REENTRANTE: a IA pode mandar pedidos em paralelo; com o gancho antigo, duas
+    -- execucoes ao mesmo tempo podiam deixar o print trocado para sempre (saida de todo o jogo engolida).
+    -- Cada execucao recebe o que a sua propria thread imprime; threads filhas caem em todas as ativas.
+    local hk = STATE.printHook
+    if not hk then hk = { active = 0, sinks = {} }; STATE.printHook = hk end
+    if hk.active == 0 then
+        hk.orig = print
+        hk.installed = pcall(function()
+            print = function(...)
+                local sink = hk.sinks[coroutine.running()]
+                if sink then return sink(...) end
+                local any = false
+                for _, sk in pairs(hk.sinks) do sk(...); any = true end
+                if not any and hk.orig then return hk.orig(...) end
+            end
+        end)
+    end
+    hk.active = hk.active + 1
+    local me = coroutine.running()
+    hk.sinks[me] = capture
     local ok, res = pcall(fn)
-    if hooked then pcall(function() print = oldPrint end) end
+    hk.sinks[me] = nil
+    hk.active = hk.active - 1
+    if hk.active <= 0 then
+        hk.active = 0
+        if hk.installed then pcall(function() print = hk.orig end) end
+    end
     local text = ""
     if #logs > 0 then text = table.concat(logs, "\n") end
-    return { ok = ok, output = text, result = tostring(res) }
+    local out = { ok = ok, output = text, result = tostring(res) }
+    if not ok then out.error = tostring(res) end
+    return out
 end
 
 local function listScripts(limit)
@@ -1271,6 +1351,7 @@ addTool("read_file", "Le um arquivo de texto da pasta do jogo.",
     { path = { type = "string" } }, { "path" },
     function(args)
         if not readfile then return { ok = false, error = "executor sem readfile" } end
+        if trim(tostring(args.path or "")) == "" then return { ok = false, error = "informe o caminho do arquivo (path)" } end
         local p = safeJoin(args.path)
         if not p then return { ok = false, error = "caminho invalido" } end
         local ok, data = pcall(readfile, p)
@@ -1284,6 +1365,7 @@ addTool("write_file", "Cria ou sobrescreve um arquivo de texto na pasta do jogo.
     { path = { type = "string" }, content = { type = "string" } }, { "path", "content" },
     function(args)
         if not writefile then return { ok = false, error = "executor sem writefile" } end
+        if trim(tostring(args.path or "")) == "" then return { ok = false, error = "informe o caminho do arquivo (path)" } end
         local p = safeJoin(args.path)
         if not p then return { ok = false, error = "caminho invalido" } end
         ensureDir()
@@ -1296,6 +1378,7 @@ addTool("delete_file", "Apaga um arquivo da pasta do jogo.",
     { path = { type = "string" } }, { "path" },
     function(args)
         if not delfile then return { ok = false, error = "executor sem delfile" } end
+        if trim(tostring(args.path or "")) == "" then return { ok = false, error = "informe o caminho do arquivo (path)" } end
         local p = safeJoin(args.path)
         if not p then return { ok = false, error = "caminho invalido" } end
         local ok = pcall(delfile, p)
@@ -1384,13 +1467,24 @@ dispatch = function(body, ctx)
         return { jsonrpc = "2.0", id = id, result = { tools = specs } }
     elseif method == "tools/call" then
         local name = params.name
-        local args = params.arguments or {}
+        local args = params.arguments
+        if type(args) ~= "table" then args = {} end
         local t = findTool(name)
         if not t then
             return {
                 jsonrpc = "2.0", id = id,
                 result = { content = { { type = "text", text = "ferramenta desconhecida: " .. tostring(name) } }, isError = true },
             }
+        end
+        -- argumento obrigatorio ausente: erro claro (antes aparecia "nil" no meio da mensagem)
+        local missing = {}
+        for _, rk in ipairs(t.inputSchema.required or {}) do
+            if args[rk] == nil then missing[#missing + 1] = rk end
+        end
+        if #missing > 0 then
+            local okm, textm = pcall(HttpService.JSONEncode, HttpService,
+                { ok = false, error = "argumento obrigatorio ausente: " .. table.concat(missing, ", ") })
+            return { jsonrpc = "2.0", id = id, result = { content = { { type = "text", text = okm and textm or "argumento obrigatorio ausente" } }, isError = false } }
         end
         local ok, res = pcall(t.fn, args, ctx)
         if not ok then res = { ok = false, error = tostring(res) } end
@@ -1532,6 +1626,21 @@ local function wsSend(tbl)
     return pcall(function() ws:Send(raw) end)
 end
 
+-- Chama o tratador de pedidos da IA sem deixar um erro interno virar silencio: a IA
+-- recebe um erro JSON-RPC imediato (em vez de esperar o tempo limite) e o erro vira relatorio.
+local function safeHandle(e)
+    local ok, resp = xpcall(handleEnvelope, function(m) return tostring(m) .. "\n" .. tostring(debug.traceback("", 2)) end, e)
+    if ok then return resp end
+    DIAG.report("Erro ao tratar um pedido da IA", resp)
+    local id
+    pcall(function() id = HttpService:JSONDecode(e.body).id end)
+    local okj, out = pcall(HttpService.JSONEncode, HttpService, {
+        jsonrpc = "2.0", id = id,
+        error = { code = -32603, message = "erro interno do painel: " .. tostring(resp):gsub("\n.*", ""):sub(1, 200) },
+    })
+    return okj and out or ""
+end
+
 handleWs = function(raw, gen)
     local ok, msg = pcall(HttpService.JSONDecode, HttpService, raw)
     if not ok or type(msg) ~= "table" then return end
@@ -1548,17 +1657,17 @@ handleWs = function(raw, gen)
     elseif t == "pong" then
         -- resposta ao nosso ping: so prova que a ponte esta viva (lastRx ja foi atualizado)
     elseif t == "request" then
-        task.spawn(function()
-            local resp = handleEnvelope(msg)
+        task.spawn(DIAG.safe("pedido da IA (WebSocket)", function()
+            local resp = safeHandle(msg)
             wsSend({ type = "response", id = msg.id, body = resp or "" })
-        end)
+        end))
     elseif t == "error" then
         local m = tostring(msg.message or "erro")
         log("Ponte: " .. m)
         if m:lower():find("senha", 1, true) then
             STATE.armed = false
             STATE.link = "senha da ponte recusada"
-            pcall(toast, "A ponte recusou a senha. Confira e arme de novo.")
+            DIAG.report("Senha recusada pela ponte", "A ponte recusou a senha do painel: ela foi iniciada com outra senha. Confira a senha e arme de novo.")
         end
     end
 end
@@ -1608,7 +1717,7 @@ startWebSocket = function(gen)
         end
     end)
     -- Watchdog: ping periodico e deteccao de conexao muda.
-    task.spawn(function()
+    task.spawn(DIAG.safe("watchdog do WebSocket", function()
         local lastPing = timeNow()
         while STATE.armed and STATE.gen == gen and STATE.ws == ws do
             task.wait(2)
@@ -1628,7 +1737,7 @@ startWebSocket = function(gen)
                 return
             end
         end
-    end)
+    end))
     return true
 end
 
@@ -1709,7 +1818,7 @@ startPolling = function(gen)
     if not base then return false, "URL invalida" end
     if STATE.polling == gen then return true end    -- ja existe um laco para esta geracao
     STATE.polling = gen
-    task.spawn(function()
+    task.spawn(DIAG.safe("polling HTTP", function()
         local fails = 0
         while STATE.armed and STATE.gen == gen do
             STATE.link = "conectando (polling)"
@@ -1730,8 +1839,8 @@ startPolling = function(gen)
             end
             if code == 403 then
                 STATE.link = "senha da ponte recusada"
-                log("Ponte recusou a senha da ponte (403).")
-                pcall(toast, "A ponte recusou a senha. Confira e arme de novo.")
+                STATE.lastHello = "recusado (HTTP 403)"
+                DIAG.report("Senha recusada pela ponte", "A ponte respondeu 403: a senha do painel e diferente da senha com que a ponte foi iniciada. Confira a senha e arme de novo.")
                 STATE.polling = nil
                 return
             end
@@ -1743,15 +1852,17 @@ startPolling = function(gen)
                 if code ~= 0 and not herr then
                     why = "HTTP " .. tostring(code) .. " " .. ((tostring(body or ""):sub(1, 60)):gsub("%s+", " "))
                 end
+                STATE.lastHello = "falhou: " .. why
                 log(string.format("Ponte offline em %s (%s). Tentando em %.0fs.", base.http, why, delay))
                 if fails == 1 and STATE.warned ~= gen then
                     STATE.warned = gen
-                    pcall(toast, "Nao alcancei a ponte em " .. base.http .. ". Confira a URL que a IA mandou e se a ponte esta rodando.")
+                    DIAG.report("Ponte offline", "Nao alcancei a ponte em " .. base.http .. " (" .. why .. "). Confira a URL que a IA mandou e se a ponte esta rodando.")
                 end
                 task.wait(delay)
             else
                 fails = 0
                 STATE.link = "conectado (polling)"
+                STATE.lastHello = "ok (id " .. tostring(cid):sub(1, 6) .. ")"
                 log("Polling conectado: " .. tostring(cid))
                 while STATE.armed and STATE.gen == gen do
                     local r, err = httpJson("GET", base.http .. "/next?id=" .. cid .. "&wait=8&t=" .. tostring(timeNow()))
@@ -1763,10 +1874,12 @@ startPolling = function(gen)
                         if ok and type(env) == "table" and env.type == "request" then
                             -- cada pedido na propria thread: uma ferramenta lenta
                             -- nao pode travar o recebimento dos proximos
-                            task.spawn(function()
-                                local resp = handleEnvelope(env)
+                            task.spawn(DIAG.safe("pedido da IA (polling)", function()
+                                local resp = safeHandle(env)
                                 httpJson("POST", base.http .. "/send", { id = env.id, peer = env.peer, body = resp or "" }, 15)
-                            end)
+                            end))
+                        else
+                            task.wait(0.15)    -- resposta inesperada: nunca girar sem pausa
                         end
                     elseif c == 204 then
                         task.wait(0.15)
@@ -1780,7 +1893,7 @@ startPolling = function(gen)
             end
         end
         if STATE.polling == gen then STATE.polling = nil end
-    end)
+    end))
     return true
 end
 
@@ -1789,6 +1902,19 @@ startServer = function()
         STATE.link = "sem senha"
         pcall(toast, "Crie uma senha antes de armar.")
         return
+    end
+    -- Compatibilidade: so arma se o executor consegue falar com a ponte
+    if DIAG.compat then
+        local okc, fatal, warns = pcall(DIAG.compat)
+        if okc and type(fatal) == "table" and #fatal > 0 then
+            STATE.link = "incompativel"
+            DIAG.report("Incompatibilidade ao armar", table.concat(fatal, "\n"), "erro", fatal[1])
+            return
+        end
+        if okc and type(warns) == "table" and #warns > 0 and not DIAG.warnedCompat then
+            DIAG.warnedCompat = true
+            DIAG.report("Compatibilidade parcial", table.concat(warns, "\n"), "aviso", warns[1])
+        end
     end
     STATE.gen = STATE.gen + 1
     STATE.armed = true
@@ -1802,7 +1928,7 @@ startServer = function()
     STATE.link = "abrindo"
     log("Armando servidor em " .. effectiveUrl())
     local gen = STATE.gen
-    task.spawn(function()
+    task.spawn(DIAG.safe("armar servidor", function()
         -- Pre-checagem com tempo limite: wsConnect nao tem timeout e pode travar por
         -- minutos num endereco que nao responde, sem nenhuma mensagem. O /health ou
         -- responde logo ou falha logo, e diz se a ponte e a compacta (so HTTP).
@@ -1812,6 +1938,7 @@ startServer = function()
             if pb then
                 local pr, perr = httpJson("GET", pb.http .. "/health", nil, 6)
                 local pcode, pbody = resStatus(pr)
+                STATE.lastCheck = string.format("GET %s/health -> %s", pb.http, pcode == 200 and "HTTP 200" or ("falhou: " .. tostring(perr or pcode)))
                 if STATE.gen ~= gen or not STATE.armed then return end
                 if pcode == 200 then
                     local okj, hd = pcall(HttpService.JSONDecode, HttpService, tostring(pbody or ""))
@@ -1823,11 +1950,9 @@ startServer = function()
                     STATE.warned = gen
                     local phost = pb.hostport:match("^([^:]+)") or ""
                     if phost == "127.0.0.1" or phost == "localhost" then
-                        log("Nada respondeu em " .. pb.http .. ": nao ha ponte rodando neste aparelho.")
-                        pcall(toast, "Nenhuma ponte em 127.0.0.1. Copie o pacote para a IA e use a URL que ela mandar.")
+                        DIAG.report("Nenhuma ponte em 127.0.0.1", "Nada respondeu em " .. pb.http .. " (" .. tostring(perr or pcode) .. "): nao ha ponte rodando neste aparelho. Copie o pacote para a IA e use a URL que ela mandar.")
                     else
-                        log("Nao alcancei a ponte em " .. pb.http .. " (" .. tostring(perr or pcode) .. ").")
-                        pcall(toast, "Nao alcancei a ponte em " .. pb.http .. ". Confira a URL que a IA mandou e se a ponte esta rodando.")
+                        DIAG.report("Ponte inalcancavel", "Nao alcancei a ponte em " .. pb.http .. " (" .. tostring(perr or pcode) .. "). Confira a URL que a IA mandou e se a ponte esta rodando.")
                     end
                 end
             end
@@ -1849,11 +1974,10 @@ startServer = function()
                 scheduleWsRetry(gen)    -- sem request(): so resta insistir no WebSocket
             else
                 STATE.link = "sem transporte"
-                toast("Executor sem WebSocket e sem request().")
-                log("Sem transporte de rede.")
+                DIAG.report("Sem transporte de rede", "Executor sem WebSocket e sem request(): nao ha como falar com a ponte.")
             end
         end
-    end)
+    end))
 end
 
 stopServer = function()
@@ -2075,7 +2199,7 @@ local function checkbox(parent, text, x, y, w)
         sqSt.Color = checked and C.accent2 or C.line
         lbl.TextColor3 = checked and C.text or C.dim
     end
-    btn.Activated:Connect(function() set(not checked) end)
+    btn.Activated:Connect(DIAG.safe("btn", function() set(not checked) end))
     return { set = set, get = function() return checked end, button = btn }
 end
 
@@ -2337,7 +2461,7 @@ for i = 1, #TABS do
     local t = TABS[i]
     local b = button(tabBar, t.nome, 16 + (i - 1) * (tabW + 6), 7, tabW, 32, C.panel2, C.dim)
     b.TextSize = 11
-    b.Activated:Connect(function() selectTab(t.id) end)
+    b.Activated:Connect(DIAG.safe("b", function() selectTab(t.id) end))
     local u = mk("Frame", {
         AnchorPoint = Vector2.new(0, 1),
         Position = UDim2.new(0, 8, 1, -3),
@@ -2498,7 +2622,7 @@ local function closeClipWindow()
     clipOverlay.Visible = false
 end
 
-clipCloseBtn.Activated:Connect(closeClipWindow)
+clipCloseBtn.Activated:Connect(DIAG.safe("clipCloseBtn", closeClipWindow))
 
 -- ---------- IAs CONECTADAS ----------
 label(aisPane, "IAs que ja falaram com o servidor", 0, 0, innerW - 120, 18, 10, C.accent2, true)
@@ -2671,6 +2795,10 @@ regra fica na ponte; quem decide e este Lua.
 ------------------------------------------------------------------
 5) PROBLEMAS COMUNS
 ------------------------------------------------------------------
+  - Notificacao vermelha no topo (dura 10 s): e um erro do painel. Toque
+    em "Copiar log" e cole no chat; o mesmo log fica salvo em
+    mcp_painel/ultimo_erro.txt. "Fechar" esconde a notificacao. Se o
+    clipboard falhar, o log abre numa janela de texto para copiar na mao.
   - LINK "offline": a ponte nao esta rodando ou a URL esta errada. Com
     127.0.0.1 so ha ponte se algo roda NESTE aparelho; no modo arquivo
     unico use a URL que a IA mandar e confira se a IA subiu a ponte.
@@ -2749,8 +2877,8 @@ local function setHelpMode(mode)
     humanUnder.Visible = not ia
     aiUnder.Visible = ia
 end
-humanBtn.Activated:Connect(function() setHelpMode("humano") end)
-aiBtn.Activated:Connect(function() setHelpMode("ia") end)
+humanBtn.Activated:Connect(DIAG.safe("humanBtn", function() setHelpMode("humano") end))
+aiBtn.Activated:Connect(DIAG.safe("aiBtn", function() setHelpMode("ia") end))
 setHelpMode("humano")
 
 -- ---------- TOAST ----------
@@ -2825,18 +2953,18 @@ renderAis = function()
             12, 26, innerW - 170, 16, 11, s.kicked and C.warn or C.ok, false)
 
         local kb = button(row, "Expulsar", innerW - 148, 11, 68, 28, C.field, C.text)
-        kb.Activated:Connect(function()
+        kb.Activated:Connect(DIAG.safe("kb", function()
             s.kicked = true
             toast("IA expulsa: " .. tostring(ip))
             refreshUI()
-        end)
+        end))
         local bb = button(row, "Bloquear", innerW - 76, 11, 68, 28, C.danger, C.text)
-        bb.Activated:Connect(function()
+        bb.Activated:Connect(DIAG.safe("bb", function()
             addBlacklist(ip)
             s.kicked = true
             toast("IP bloqueado: " .. tostring(ip))
             refreshUI()
-        end)
+        end))
         aisRows[#aisRows + 1] = row
     end
 end
@@ -2864,11 +2992,11 @@ renderBl = function()
         mk("UIStroke", { Color = C.line, Thickness = 1, Transparency = 0.4 }, row)
         label(row, ip, 12, 9, innerW - 110, 20, 12, C.text, false)
         local rb = button(row, "Remover", innerW - 90, 5, 80, 28, C.field, C.text)
-        rb.Activated:Connect(function()
+        rb.Activated:Connect(DIAG.safe("rb", function()
             removeBlacklist(ip)
             toast("Removido: " .. tostring(ip))
             refreshUI()
-        end)
+        end))
         blRows[#blRows + 1] = row
     end
 end
@@ -3031,7 +3159,7 @@ end
 -- Texto copiado: instrucoes passo a passo para a IA + o codigo da ponte.
 -- O guia completo (ferramentas, permissoes, regras) vem do proprio servidor
 -- no initialize do MCP.
-local function buildAiPackage()
+local function buildAiPackage(withCode)
     local senha = (CFG.password ~= "" and CFG.password) or "<DEFINA-UMA-SENHA-NO-PAINEL>"
     local base = parseBase(effectiveUrl())
     local hp = base and base.hostport or ("127.0.0.1:" .. portText())
@@ -3103,9 +3231,21 @@ local function buildAiPackage()
     add("ALTERNATIVA (se voce nao consegue receber conexoes nem abrir tunel): o dono roda esta mesma")
     add("ponte no celular (Termux) e voce conecta em http://IP-DO-CELULAR:" .. port .. "/mcp.")
     add("")
-    add("==================== CODIGO DA PONTE (PONTE_MCP.py) ====================")
-    add(BRIDGE_SRC)
-    add("==================== FIM DO CODIGO DA PONTE ====================")
+    if withCode == false then
+        add("==================== CODIGO DA PONTE ====================")
+        add("O codigo da ponte NAO veio neste texto (a area de transferencia do executor nao aceita texto grande).")
+        add("O dono vai anexar o arquivo EXECUTAR_NO_DELTA.txt (o script do Delta). Extraia a ponte dele assim:")
+        add("python3 - <<'EOF'")
+        add('s = open("EXECUTAR_NO_DELTA.txt", encoding="utf-8").read()')
+        add('a = s.index("local BRIDGE_SRC = [==[\\n") + len("local BRIDGE_SRC = [==[\\n")')
+        add('open("PONTE_MCP.py", "w", encoding="utf-8").write(s[a:s.index("]==]", a)])')
+        add("EOF")
+        add("Depois siga os passos acima a partir do PASSO 1 item c).")
+    else
+        add("==================== CODIGO DA PONTE (PONTE_MCP.py) ====================")
+        add(BRIDGE_SRC)
+        add("==================== FIM DO CODIGO DA PONTE ====================")
+    end
     return table.concat(L, "\n")
 end
 
@@ -3167,25 +3307,310 @@ local function sameClip(a, b)
     return norm(a) == norm(b)
 end
 
--- Tenta todos os escritores e confere a leitura quando possivel.
--- Devolve true + nome do metodo que funcionou.
+-- Tenta todos os escritores e confere a leitura quando possivel (v2.7).
+-- Devolve: ok, nomeDoMetodo, status. Status:
+--   "confirmado"      a leitura devolveu exatamente o texto
+--   "sem_leitura"     o executor nao tem getclipboard: so sabemos que nao deu erro
+--   "nao_confirmado"  escreveu sem erro, mas a leitura nao bateu (clipboard assincrono?)
+--   "truncado"        o executor cortou o texto (texto grande demais)
+--   "falhou"          nenhum escritor funcionou
 local function writeClipboard(text)
     local reader = clipboardReader()
     local writers = clipboardWriters()
+    local wrote, truncated = nil, false
     for i = 1, #writers do
         local w = writers[i]
         local ok, res = pcall(w.f, text)
         if ok and res ~= false then
-            if reader then
-                local ok2, got = pcall(reader)
-                if ok2 and sameClip(got, text) then return true, w.nome end
-            else
-                return true, w.nome
+            wrote = wrote or w.nome
+            if not reader then return true, w.nome, "sem_leitura" end
+            local got
+            for attempt = 1, 4 do      -- o clipboard do Android pode ser assincrono: ate ~0,45 s
+                local ok2, g = pcall(reader)
+                if ok2 then got = g end
+                if ok2 and sameClip(g, text) then return true, w.nome, "confirmado" end
+                if attempt < 4 then task.wait(0.15) end
+            end
+            if type(got) == "string" and #got > 0 and #got < #text and text:sub(1, #got) == got then
+                truncated = true
             end
         end
     end
-    return false, nil
+    if truncated then return false, wrote, "truncado" end
+    if wrote then return true, wrote, "nao_confirmado" end
+    return false, nil, "falhou"
 end
+
+-- ---------- DIAGNOSTICO: capacidades, compatibilidade e relatorio ----------
+-- valor de uma consulta que pode falhar em alguns executores (nunca mostra mensagem de erro crua)
+function DIAG.try(fn)
+    local ok, v = pcall(fn)
+    if ok and v ~= nil then return tostring(v) end
+    return "indisponivel"
+end
+
+function DIAG.execName()
+    local ok, n, v = pcall(function()
+        if identifyexecutor then return identifyexecutor() end
+    end)
+    if ok and n then return tostring(n) .. (v and (" " .. tostring(v)) or "") end
+    return "desconhecido"
+end
+
+-- { nome, presente, efeito se faltar, grupo }  (grupo "arq" = funcoes de arquivo)
+function DIAG.caps()
+    local function f(x) return type(x) == "function" end
+    return {
+        { "request/http_request", requestFn ~= nil, "sem isso o painel nao fala com a ponte por HTTP" },
+        { "WebSocket.connect", wsConnect ~= nil, "so afeta a ponte completa (a compacta usa HTTP)" },
+        { "loadstring", f(loadstr), "a ferramenta run_lua (executar scripts) nao funciona", "w" },
+        { "writefile", f(writefile), "senha nao e salva; ferramentas de arquivo falham", "arq" },
+        { "readfile", f(readfile), "senha nao e carregada; ferramentas de arquivo falham", "arq" },
+        { "isfile", f(isfile), "idem", "arq" },
+        { "isfolder", f(isfolder), "pasta mcp_painel nao e criada", "arq" },
+        { "makefolder", f(makefolder), "pasta mcp_painel nao e criada", "arq" },
+        { "listfiles", f(listfiles), "listar arquivos nao funciona", "arq" },
+        { "delfile", f(delfile), "apagar arquivos nao funciona", "arq" },
+        { "setclipboard (algum)", #clipboardWriters() > 0, "os botoes de copiar usam a janela de texto", "w" },
+        { "getclipboard", clipboardReader() ~= nil, "a copia nao pode ser confirmada" },
+        { "decompile", f(decompile), "a ferramenta decompile_script nao funciona", "w" },
+        { "getgenv", f(getgenv), "alguns recursos avancados" },
+        { "gethui", f(gethui), "o painel usa CoreGui/PlayerGui" },
+    }
+end
+
+-- Devolve fatal (impede de armar) e warns (recursos limitados).
+function DIAG.compat()
+    local fatal, warns = {}, {}
+    if requestFn == nil and wsConnect == nil then
+        fatal[#fatal + 1] = "Executor (" .. DIAG.execName() .. ") sem request() e sem WebSocket: nao ha como falar com a ponte."
+    end
+    local okj, back = pcall(function()
+        return HttpService:JSONDecode(HttpService:JSONEncode({ a = 1, b = { 1, 2 }, c = "x" }))
+    end)
+    if not okj or type(back) ~= "table" or back.a ~= 1 or type(back.b) ~= "table" or back.c ~= "x" then
+        fatal[#fatal + 1] = "HttpService nao codifica/decodifica JSON direito (" .. tostring(back) .. ")."
+    end
+    if not parseBase(effectiveUrl()) then
+        fatal[#fatal + 1] = "URL invalida: confira o campo URL (exemplo: http://192.168.0.10:8765)."
+    end
+    local missingFiles = {}
+    for _, c in ipairs(DIAG.caps()) do
+        if not c[2] then
+            if c[4] == "arq" then missingFiles[#missingFiles + 1] = c[1]
+            elseif c[4] == "w" then warns[#warns + 1] = "Falta " .. c[1] .. ": " .. c[3] .. "." end
+        end
+    end
+    if #missingFiles > 0 then
+        warns[#warns + 1] = "Faltam funcoes de arquivo (" .. table.concat(missingFiles, ", ") .. "): a senha nao sera salva e as ferramentas de arquivo falham."
+    end
+    return fatal, warns
+end
+
+function DIAG.mask(text)
+    local pw = CFG.password
+    if type(pw) == "string" and #pw >= 4 then
+        local plain = pw:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0")
+        text = text:gsub(plain, "***")
+    end
+    return text
+end
+
+function DIAG.buildReport()
+    local L = {}
+    local function add(s) L[#L + 1] = tostring(s) end
+    add("===== RELATORIO DE ERRO - PAINEL MCP v" .. DIAG.version .. " =====")
+    add("Gerado em: " .. DIAG.try(function() return os.date("%Y-%m-%d %H:%M:%S") end))
+    add("")
+    add("--- ERROS (do mais recente para o mais antigo) ---")
+    if #DIAG.errors == 0 then add("(nenhum erro registrado nesta sessao)") end
+    for i = #DIAG.errors, math.max(1, #DIAG.errors - 11), -1 do
+        local e = DIAG.errors[i]
+        add(string.format("[%s] %s %s", e.t, string.upper(e.level), e.title))
+        add("   " .. e.detail:gsub("\n", "\n   "))
+    end
+    add("")
+    add("--- AMBIENTE ---")
+    add("Executor: " .. DIAG.execName())
+    add("Roblox: " .. DIAG.try(function() return version() end))
+    add("Plataforma: " .. DIAG.try(function() return UserInputService:GetPlatform() end) ..
+        "  toque=" .. DIAG.try(function() return UserInputService.TouchEnabled end))
+    add("Jogo: PlaceId=" .. tostring(game.PlaceId) .. " JobId=" .. tostring(game.JobId) .. " jogador=" .. tostring(player and player.Name))
+    add("")
+    add("--- CAPACIDADES DO EXECUTOR ---")
+    for _, c in ipairs(DIAG.caps()) do
+        add(string.format("%-24s %s%s", c[1], c[2] and "ok" or "FALTA", c[2] and "" or ("  <- " .. c[3])))
+    end
+    local fatal, warns = {}, {}
+    local okc, f1, w1 = pcall(DIAG.compat)
+    if okc then fatal, warns = f1 or {}, w1 or {} end
+    add("Compatibilidade: " .. (#fatal == 0 and "ok para armar" or "IMPEDE ARMAR") .. "; avisos: " .. #warns)
+    for _, x in ipairs(fatal) do add("   FATAL: " .. x) end
+    for _, x in ipairs(warns) do add("   aviso: " .. x) end
+    add("")
+    add("--- CONFIGURACAO ---")
+    add("URL usada: " .. DIAG.try(effectiveUrl))
+    add("Campo URL: " .. tostring(CFG.url) .. "   porta: " .. tostring(CFG.port))
+    add("Senha definida: " .. ((CFG.password or "") ~= "" and ("sim (" .. #CFG.password .. " caracteres)") or "NAO"))
+    add("Filtros: so LAN=" .. tostring(CFG.lan_only) .. "  so Tailscale=" .. tostring(CFG.tailscale) .. "  max IAs=" .. tostring(CFG.max_ais))
+    add("Pasta de arquivos: " .. tostring(CFG.folder))
+    add("")
+    add("--- ESTADO ---")
+    local nSessions = 0
+    for _ in pairs(STATE.sessions or {}) do nSessions = nSessions + 1 end
+    local nBlack = 0
+    for _ in pairs(STATE.blacklist or {}) do nBlack = nBlack + 1 end
+    add("Armado=" .. tostring(STATE.armed) .. "  LINK=" .. tostring(STATE.link) .. "  fallback(polling)=" .. tostring(STATE.fallback))
+    add("welcomed=" .. tostring(STATE.welcomed) .. "  wsFails=" .. tostring(STATE.wsFails) .. "  geracao=" .. tostring(STATE.gen))
+    add("IP da ponte=" .. tostring(STATE.hostIp) .. "  IAs conectadas=" .. nSessions .. "  blacklist=" .. nBlack)
+    add("Ultimo teste do /health: " .. tostring(STATE.lastCheck or "(nao feito)"))
+    add("Ultimo /hello (polling): " .. tostring(STATE.lastHello or "(nao feito)"))
+    add("Ultima copia: " .. tostring(DIAG.lastCopy or "(nenhuma)"))
+    add("")
+    add("--- LOGS (" .. #STATE.logs .. " linhas) ---")
+    for _, line in ipairs(STATE.logs) do add(line) end
+    add("===== FIM DO RELATORIO =====")
+    return DIAG.mask(table.concat(L, "\n"))
+end
+
+function DIAG.save()
+    if not writefile then return false end
+    local ok, report = pcall(DIAG.buildReport)
+    if not ok then return false end
+    DIAG.lastReport = report
+    pcall(function()
+        if makefolder and isfolder and not isfolder(CONFIG_DIR) then makefolder(CONFIG_DIR) end
+        writefile(CONFIG_DIR .. "/ultimo_erro.txt", report)
+    end)
+    return true
+end
+
+-- Copia um texto com plano B: clipboard confirmado -> versao curta (se o texto for
+-- grande demais) -> janela de texto para copiar na mao. Devolve "ok", "curto" ou "janela".
+function DIAG.copyText(text, label, alt, prefix)
+    local function say(msg) toast((prefix and (tostring(prefix) .. "  ") or "") .. msg) end
+    local ok, via, st = writeClipboard(text)
+    DIAG.lastCopy = string.format("%s: %s via %s (%s), %d bytes", label, ok and "ok" or "FALHOU", tostring(via), tostring(st), #text)
+    log("Copia: " .. DIAG.lastCopy)
+    if ok and st ~= "truncado" and st ~= "nao_confirmado" then
+        say(label .. " copiado (" .. tostring(via) .. "). Cole no chat.")
+        return "ok", via, st
+    end
+    if st == "truncado" and alt then
+        local ok2, via2, st2 = writeClipboard(alt)
+        DIAG.lastCopy = DIAG.lastCopy .. " | versao curta: " .. tostring(st2)
+        if ok2 and st2 ~= "truncado" then
+            say("O executor nao copia texto grande. Copiei a versao curta de " .. label .. ".")
+            return "curto", via2, st2
+        end
+    end
+    pcall(openClipWindow, alt or text)
+    pcall(DIAG.save)
+    if st == "nao_confirmado" then
+        say("Nao consegui confirmar a copia. Se colar vier vazio, copie na janela de texto que abriu (segure o texto > Selecionar tudo > Copiar).")
+    else
+        say("O clipboard falhou. Copie na janela de texto que abriu (segure o texto > Selecionar tudo > Copiar).")
+    end
+    return "janela"
+end
+
+-- ---------- NOTIFICACAO DE ERRO (topo da tela, ~10 s) ----------
+-- Dentro de do...end: os locais da notificacao saem de escopo e nao gastam o limite de 200.
+do
+local errW = math.min(560, W)
+local errFrame = mk("Frame", {
+    AnchorPoint = Vector2.new(0.5, 0),
+    Position = UDim2.new(0.5, 0, 0, 8),
+    Size = UDim2.fromOffset(errW, 108),
+    BackgroundColor3 = C.dangerBg,
+    BorderSizePixel = 0,
+    Visible = false,
+    ZIndex = 95,
+}, gui)
+corner(errFrame, 10)
+local errStroke = stroke(errFrame, C.danger, 0.1, 1.5)
+local errBar = mk("Frame", {
+    Position = UDim2.fromOffset(0, 9),
+    Size = UDim2.fromOffset(4, 90),
+    BackgroundColor3 = C.danger,
+    BorderSizePixel = 0,
+    ZIndex = 96,
+}, errFrame)
+corner(errBar, 2)
+local errTitle = mk("TextLabel", {
+    Position = UDim2.fromOffset(16, 6),
+    Size = UDim2.fromOffset(errW - 32, 18),
+    BackgroundTransparency = 1,
+    Text = "",
+    TextColor3 = C.danger,
+    Font = FONTB,
+    TextSize = 13,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+    ZIndex = 96,
+}, errFrame)
+local errMsg = mk("TextLabel", {
+    Position = UDim2.fromOffset(16, 26),
+    Size = UDim2.fromOffset(errW - 32, 40),
+    BackgroundTransparency = 1,
+    Text = "",
+    TextColor3 = C.text,
+    Font = FONT,
+    TextSize = 11,
+    TextWrapped = true,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    ZIndex = 96,
+}, errFrame)
+local errCloseBtn = button(errFrame, "Fechar", errW - 16 - 130 - 8 - 100, 74, 100, 26, C.field, C.text)
+local errCopyBtn = button(errFrame, "Copiar log", errW - 16 - 130, 74, 130, 26, C.danger, C.ink)
+
+function DIAG.show(entry)
+    local aviso = entry.level == "aviso"
+    local col = aviso and C.warn or C.danger
+    errTitle.Text = (aviso and "AVISO: " or "ERRO: ") .. entry.title
+    errTitle.TextColor3 = col
+    errBar.BackgroundColor3 = col
+    errStroke.Color = col
+    errFrame.BackgroundColor3 = aviso and C.panel2 or C.dangerBg
+    errMsg.Text = tostring(entry.short or ""):sub(1, 180)
+    errCopyBtn.Text = "Copiar log"
+    errFrame.Visible = true
+    DIAG.token = (DIAG.token or 0) + 1
+    local my = DIAG.token
+    task.delay(10, function()
+        if DIAG.token == my and errFrame.Parent then errFrame.Visible = false end
+    end)
+end
+
+function DIAG.copyReport()
+    local okb, report = pcall(DIAG.buildReport)
+    if not okb then report = "Falha ao montar o relatorio: " .. tostring(report) end
+    DIAG.lastReport = report
+    pcall(DIAG.save)
+    local result = DIAG.copyText(report, "Log")
+    if result ~= "janela" then
+        errCopyBtn.Text = "Log copiado!"
+        DIAG.token = (DIAG.token or 0) + 1     -- mantem a notificacao ate o usuario fechar? nao: renova 10 s
+        local my = DIAG.token
+        task.delay(10, function()
+            if DIAG.token == my and errFrame.Parent then errFrame.Visible = false end
+        end)
+    end
+end
+
+errCloseBtn.Activated:Connect(DIAG.safe("errCloseBtn", function()
+    errFrame.Visible = false
+    DIAG.token = (DIAG.token or 0) + 1
+end))
+errCopyBtn.Activated:Connect(DIAG.safe("errCopyBtn", function()
+    DIAG.copyReport()
+end))
+
+-- erros que aconteceram antes da interface existir
+for _, entry in ipairs(DIAG.queue) do pcall(DIAG.show, entry) end
+DIAG.queue = {}
+end -- fim do escopo da notificacao de erro
 
 loadAll()
 urlBox.Text = CFG.url
@@ -3196,15 +3621,15 @@ folderBox.Text = CFG.folder
 lanCheck.set(CFG.lan_only)
 tailCheck.set(CFG.tailscale)
 
-saveBtn.Activated:Connect(function()
+saveBtn.Activated:Connect(DIAG.safe("saveBtn", function()
     syncForm()
     saveAll()
     ensureDir()
     toast("Senha salva. URL/porta/extras nao sao salvos.")
     refreshUI()
-end)
+end))
 
-armBtn.Activated:Connect(function()
+armBtn.Activated:Connect(DIAG.safe("armBtn", function()
     syncForm()
     if STATE.armed then
         stopServer()
@@ -3217,12 +3642,12 @@ armBtn.Activated:Connect(function()
         end
             saveAll()
         startServer()
-        toast("Armando servidor MCP...")
+        if STATE.armed then toast("Armando servidor MCP...") end
     end
     refreshUI()
-end)
+end))
 
-copyBtn.Activated:Connect(function()
+copyBtn.Activated:Connect(DIAG.safe("copyBtn", function()
     syncForm()
     if CFG.password == "" then
         toast("Crie uma senha antes de copiar o pacote.")
@@ -3230,36 +3655,29 @@ copyBtn.Activated:Connect(function()
         return
     end
     -- pcall: um erro ao montar o texto nao pode "matar" o botao em silencio
-    local built, pkg = pcall(buildAiPackage)
-    if not built or type(pkg) ~= "string" or pkg == "" then
-        toast("Falha ao montar o pacote: " .. tostring(pkg))
+    local built, full = pcall(buildAiPackage, true)
+    if not built or type(full) ~= "string" or full == "" then
+        DIAG.report("Falha ao montar o pacote para a IA", tostring(full))
         return
     end
-    local ok, via = writeClipboard(pkg)
-    if ok then
+    local okS, short = pcall(buildAiPackage, false)
+    local result = DIAG.copyText(full, "Pacote", okS and short or nil)
+    if result ~= "janela" then
         copyBtn.Text = "Pacote copiado!"
-        toast("Pacote copiado (" .. tostring(via) .. "). Cole na IA.")
         task.delay(2.2, function()
             if copyBtn and copyBtn.Parent then copyBtn.Text = "Copiar pacote para IA" end
         end)
-    else
-        local opened = pcall(openClipWindow, pkg)
-        if opened then
-            toast("Clipboard falhou. Copie manualmente na janela que abriu.")
-        else
-            toast("Clipboard falhou. Use a URL: " .. effectiveUrl() .. "/mcp")
-        end
     end
-end)
+end))
 
-clipCopyBtn.Activated:Connect(function()
+clipCopyBtn.Activated:Connect(DIAG.safe("clipCopyBtn", function()
     local pkg = clipText.Text or ""
     if pkg == "" then
         toast("Nada para copiar.")
         return
     end
-    local ok, via = writeClipboard(pkg)
-    if ok then
+    local ok, via, st = writeClipboard(pkg)
+    if ok and st ~= "truncado" then
         toast("Copiado (" .. tostring(via) .. "). Cole na IA.")
         closeClipWindow()
     else
@@ -3270,9 +3688,9 @@ clipCopyBtn.Activated:Connect(function()
         end)
         toast("Ainda sem clipboard. Segure o texto e escolha Copiar.")
     end
-end)
+end))
 
-testBtn.Activated:Connect(function()
+testBtn.Activated:Connect(DIAG.safe("testBtn", function()
     syncForm()
     local base = parseBase(effectiveUrl())
     if not base then
@@ -3285,7 +3703,7 @@ testBtn.Activated:Connect(function()
     end
     local old = testBtn.Text
     testBtn.Text = "Testando..."
-    task.spawn(function()
+    task.spawn(DIAG.safe("Testar conexao", function()
         -- request() sem tempo limite trava em endereco que nao responde: limite de 8 s
         local box = { done = false }
         local t0 = os.clock()
@@ -3338,7 +3756,7 @@ testBtn.Activated:Connect(function()
         -- relatorio completo, copiado para colar no chat
         local L = {}
         local function add(line) L[#L + 1] = line end
-        add("DIAGNOSTICO DO PAINEL MCP (v2.6)")
+        add("DIAGNOSTICO DO PAINEL MCP (v" .. DIAG.version .. ")")
         add("Resultado: " .. short)
         add("URL usada: " .. base.http)
         add("Senha definida: " .. (CFG.password ~= "" and "sim" or "NAO"))
@@ -3353,32 +3771,28 @@ testBtn.Activated:Connect(function()
         end
         add("Ultimos eventos:")
         for i = math.max(1, #STATE.logs - 7), #STATE.logs do add("  " .. tostring(STATE.logs[i])) end
+        add("")
+        add(DIAG.buildReport())
         local report = table.concat(L, "\n")
-        local copied = writeClipboard(report)
-        if copied then
-            toast(short .. "  [Diagnostico copiado: cole no chat]")
-        else
-            toast(short)
-            pcall(openClipWindow, report)
-        end
+        DIAG.copyText(report, "Diagnostico", nil, short)
         testBtn.Text = old
-    end)
-end)
+    end))
+end))
 
-refreshAisBtn.Activated:Connect(function()
+refreshAisBtn.Activated:Connect(DIAG.safe("refreshAisBtn", function()
     lastAisSig = nil
     refreshUI()
     toast("Lista atualizada.")
-end)
+end))
 
-blAdd.Activated:Connect(function()
+blAdd.Activated:Connect(DIAG.safe("blAdd", function()
     local ip = trim(blInput.Text)
     if ip == "" then toast("Digite um IP."); return end
     addBlacklist(ip)
     blInput.Text = ""
     toast("Adicionado: " .. ip)
     refreshUI()
-end)
+end))
 
 -- ---------- JANELA: ABRIR / FECHAR / ARRASTAR COM TRAVA ----------
 local function setRootOffset(ox, oy)
@@ -3402,8 +3816,8 @@ local function setOpen(v)
     end
 end
 
-closeBtn.Activated:Connect(function() setOpen(false) end)
-minBtn.Activated:Connect(function() setOpen(false) end)
+closeBtn.Activated:Connect(DIAG.safe("closeBtn", function() setOpen(false) end))
+minBtn.Activated:Connect(DIAG.safe("minBtn", function() setOpen(false) end))
 
 local panelDrag, pStart, pStartPos = false, nil, nil
 dragZone.InputBegan:Connect(function(input)
@@ -3532,7 +3946,7 @@ task.spawn(function()
     end
 end)
 
-log("Painel MCP v2.6 carregado. Configure a URL, a senha e clique em Salvar.")
+log("Painel MCP v" .. DIAG.version .. " carregado. Configure a URL, a senha e clique em Salvar.")
 task.delay(1, function()
-    pcall(toast, "Painel MCP v2.6. Cole no campo URL o endereco que a IA mandou (127.0.0.1 so vale se a ponte roda neste aparelho), salve e arme.")
+    pcall(toast, "Painel MCP v" .. DIAG.version .. ". Cole no campo URL o endereco que a IA mandou (127.0.0.1 so vale se a ponte roda neste aparelho), salve e arme.")
 end)
