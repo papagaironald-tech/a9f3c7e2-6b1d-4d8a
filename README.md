@@ -1954,6 +1954,13 @@ startServer = function()
                     else
                         DIAG.report("Ponte inalcancavel", "Nao alcancei a ponte em " .. pb.http .. " (" .. tostring(perr or pcode) .. "). Confira a URL que a IA mandou e se a ponte esta rodando.")
                     end
+                    -- sonda de internet (para o relatorio): separa "a ponte nao responde" de "o executor esta sem rede"
+                    task.spawn(DIAG.safe("sonda de internet", function()
+                        local nr, ne = httpJson("GET", "https://www.google.com/generate_204", nil, 6)
+                        local nc = resStatus(nr)
+                        STATE.internet = nc ~= 0 and ("HTTP " .. tostring(nc)) or ("falhou: " .. tostring(ne))
+                        if DIAG.save then pcall(DIAG.save) end
+                    end))
                 end
             end
         end
@@ -3234,7 +3241,10 @@ local function buildAiPackage(withCode)
     if withCode == false then
         add("==================== CODIGO DA PONTE ====================")
         add("O codigo da ponte NAO veio neste texto (a area de transferencia do executor nao aceita texto grande).")
-        add("O dono vai anexar o arquivo EXECUTAR_NO_DELTA.txt (o script do Delta). Extraia a ponte dele assim:")
+        add("O dono vai anexar UM destes arquivos (ficam na pasta mcp_painel do Delta, no celular):")
+        add("  - PONTE_MCP.py: a ponte pronta. Salve e siga o PASSO 1 a partir do item c).")
+        add("  - PACOTE_PARA_IA.txt: este mesmo texto completo, com o codigo da ponte no fim.")
+        add("  - EXECUTAR_NO_DELTA.txt: o script do Delta. Extraia a ponte dele assim:")
         add("python3 - <<'EOF'")
         add('s = open("EXECUTAR_NO_DELTA.txt", encoding="utf-8").read()')
         add('a = s.index("local BRIDGE_SRC = [==[\\n") + len("local BRIDGE_SRC = [==[\\n")')
@@ -3465,6 +3475,7 @@ function DIAG.buildReport()
     add("IP da ponte=" .. tostring(STATE.hostIp) .. "  IAs conectadas=" .. nSessions .. "  blacklist=" .. nBlack)
     add("Ultimo teste do /health: " .. tostring(STATE.lastCheck or "(nao feito)"))
     add("Ultimo /hello (polling): " .. tostring(STATE.lastHello or "(nao feito)"))
+    add("Internet do executor (generate_204): " .. tostring(STATE.internet or "(nao testado)"))
     add("Ultima copia: " .. tostring(DIAG.lastCopy or "(nenhuma)"))
     add("")
     add("--- LOGS (" .. #STATE.logs .. " linhas) ---")
@@ -3487,13 +3498,13 @@ end
 
 -- Copia um texto com plano B: clipboard confirmado -> versao curta (se o texto for
 -- grande demais) -> janela de texto para copiar na mao. Devolve "ok", "curto" ou "janela".
-function DIAG.copyText(text, label, alt, prefix)
+function DIAG.copyText(text, label, alt, prefix, suffix)
     local function say(msg) toast((prefix and (tostring(prefix) .. "  ") or "") .. msg) end
     local ok, via, st = writeClipboard(text)
     DIAG.lastCopy = string.format("%s: %s via %s (%s), %d bytes", label, ok and "ok" or "FALHOU", tostring(via), tostring(st), #text)
     log("Copia: " .. DIAG.lastCopy)
     if ok and st ~= "truncado" and st ~= "nao_confirmado" then
-        say(label .. " copiado (" .. tostring(via) .. "). Cole no chat.")
+        say(label .. " copiado (" .. tostring(via) .. "). " .. (suffix or "Cole no chat."))
         return "ok", via, st
     end
     if st == "truncado" and alt then
@@ -3654,6 +3665,15 @@ copyBtn.Activated:Connect(DIAG.safe("copyBtn", function()
         refreshUI()
         return
     end
+    -- segundo toque (ate 8 s depois): abre o pacote COMPLETO numa janela para copiar na mao
+    local offer = DIAG.offerFull
+    if offer and os.clock() < offer.untilT then
+        DIAG.offerFull = nil
+        openClipWindow(offer.text)
+        toast("Pacote completo na janela: segure o texto > Selecionar tudo > Copiar.")
+        copyBtn.Text = "Copiar pacote para IA"
+        return
+    end
     -- pcall: um erro ao montar o texto nao pode "matar" o botao em silencio
     local built, full = pcall(buildAiPackage, true)
     if not built or type(full) ~= "string" or full == "" then
@@ -3661,12 +3681,39 @@ copyBtn.Activated:Connect(DIAG.safe("copyBtn", function()
         return
     end
     local okS, short = pcall(buildAiPackage, false)
-    local result = DIAG.copyText(full, "Pacote", okS and short or nil)
-    if result ~= "janela" then
-        copyBtn.Text = "Pacote copiado!"
-        task.delay(2.2, function()
-            if copyBtn and copyBtn.Parent then copyBtn.Text = "Copiar pacote para IA" end
-        end)
+    if not okS then short = nil end
+    -- o pacote completo tambem vai para um arquivo: se o texto nao colar inteiro, anexe o arquivo na IA
+    local saved = false
+    pcall(function()
+        if writefile and makefolder and isfolder then
+            if not isfolder(CONFIG_DIR) then makefolder(CONFIG_DIR) end
+            writefile(CONFIG_DIR .. "/PACOTE_PARA_IA.txt", full)
+            saved = true
+        end
+    end)
+    if clipboardReader() ~= nil then
+        -- da para conferir a copia: tenta o completo e cai para o curto se o executor cortar
+        local result = DIAG.copyText(full, "Pacote", short)
+        if result ~= "janela" then
+            copyBtn.Text = "Pacote copiado!"
+            task.delay(2.2, function()
+                if copyBtn and copyBtn.Parent then copyBtn.Text = "Copiar pacote para IA" end
+            end)
+        end
+    else
+        -- sem getclipboard nao ha como saber se um texto grande foi copiado inteiro: copia o curto (seguro)
+        local result = DIAG.copyText(short or full, "Instrucoes", nil, nil,
+            "O codigo da ponte vai em arquivo" .. (saved and " (mcp_painel/PONTE_MCP.py ou PACOTE_PARA_IA.txt)" or "") ..
+            ": anexe na IA. Ou toque de novo aqui para o pacote completo.")
+        if result ~= "janela" then
+            copyBtn.Text = "Abrir pacote completo"
+            DIAG.offerFull = { text = full, untilT = os.clock() + 8 }
+            task.delay(8, function()
+                if copyBtn and copyBtn.Parent and copyBtn.Text == "Abrir pacote completo" then
+                    copyBtn.Text = "Copiar pacote para IA"
+                end
+            end)
+        end
     end
 end))
 
@@ -3704,31 +3751,38 @@ testBtn.Activated:Connect(DIAG.safe("testBtn", function()
     local old = testBtn.Text
     testBtn.Text = "Testando..."
     task.spawn(DIAG.safe("Testar conexao", function()
-        -- request() sem tempo limite trava em endereco que nao responde: limite de 8 s
-        local box = { done = false }
-        local t0 = os.clock()
-        task.spawn(function()
-            local ok, res = pcall(requestFn, {
-                Url = base.http .. "/health",
-                Method = "GET",
-                Headers = { Accept = "application/json" },
-            })
-            box.ok, box.res, box.done = ok, res, true
-        end)
-        while not box.done and (os.clock() - t0) < 8 do task.wait(0.1) end
-        local ms = math.floor((os.clock() - t0) * 1000)
-        local code, body, errText = 0, "", nil
-        if not box.done then
-            errText = "sem resposta em 8 s"
-        elseif not box.ok then
-            errText = tostring(box.res)
-        elseif type(box.res) == "table" then
-            code = tonumber(box.res.StatusCode or box.res.status or box.res.Status or 0) or 0
-            body = tostring(box.res.Body or box.res.body or "")
+        -- request() sem tempo limite trava em endereco que nao responde: limite de 8 s por teste
+        local function probe(url)
+            local box = { done = false }
+            local t0 = os.clock()
+            task.spawn(function()
+                local ok, res = pcall(requestFn, { Url = url, Method = "GET", Headers = { Accept = "application/json" } })
+                box.ok, box.res, box.done = ok, res, true
+            end)
+            while not box.done and (os.clock() - t0) < 8 do task.wait(0.1) end
+            local r = { ms = math.floor((os.clock() - t0) * 1000), code = 0, body = "" }
+            if not box.done then
+                r.err = "sem resposta em 8 s"
+            elseif not box.ok then
+                r.err = tostring(box.res)
+            elseif type(box.res) == "table" then
+                r.code = tonumber(box.res.StatusCode or box.res.status or box.res.Status or 0) or 0
+                r.body = tostring(box.res.Body or box.res.body or "")
+            end
+            return r
         end
+        local function show(r) return r.code ~= 0 and ("HTTP " .. r.code .. " em " .. r.ms .. " ms") or ("FALHOU em " .. r.ms .. " ms: " .. tostring(r.err)) end
+        local main = probe(base.http .. "/health")
+        local host = base.hostport:match("^([^:]+)") or ""
+        local loop
+        if host ~= "127.0.0.1" and host ~= "localhost" then
+            loop = probe("http://127.0.0.1:" .. portText() .. "/health")
+        end
+        local net = probe("https://www.google.com/generate_204")
+        STATE.internet = show(net)
         local info
-        if code == 200 then
-            local okj, data = pcall(HttpService.JSONDecode, HttpService, body)
+        if main.code == 200 then
+            local okj, data = pcall(HttpService.JSONDecode, HttpService, main.body)
             if okj and type(data) == "table" then
                 info = data
                 if type(data.ips) == "table" then STATE.hostIps = data.ips end
@@ -3739,7 +3793,7 @@ testBtn.Activated:Connect(DIAG.safe("testBtn", function()
             end
         end
         local short
-        if code == 200 then
+        if main.code == 200 then
             local ver = info and tostring(info.versao or "?") or "?"
             if info and info.painel ~= nil then
                 short = "Ponte OK (" .. ver .. ") e painel conectado. Pode usar a IA."
@@ -3747,11 +3801,15 @@ testBtn.Activated:Connect(DIAG.safe("testBtn", function()
                 short = "Ponte OK (" .. ver .. "), mas o painel ainda nao conectou. Arme o servidor e veja o LINK."
                 if info and info.veredito then short = short .. " " .. tostring(info.veredito) end
             end
-        elseif code == 0 then
-            short = "Nao alcancei a ponte em " .. base.http .. " (" .. tostring(errText)
-                .. "). Se for 127.0.0.1, nao ha ponte neste aparelho: use a URL que a IA mandar."
+        elseif main.code == 0 then
+            short = "Nao alcancei a ponte em " .. base.http .. " (" .. tostring(main.err) .. ")."
+            if net.code ~= 0 then
+                short = short .. " A internet do executor funciona, entao o problema e a ponte/URL: use a URL que a IA mandar."
+            else
+                short = short .. " O executor tambem nao acessa a internet (" .. tostring(net.err) .. "): confira a rede/VPN do celular."
+            end
         else
-            short = "A ponte respondeu HTTP " .. tostring(code) .. ". Esse endereco nao parece ser a ponte MCP."
+            short = "A ponte respondeu HTTP " .. tostring(main.code) .. ". Esse endereco nao parece ser a ponte MCP."
         end
         -- relatorio completo, copiado para colar no chat
         local L = {}
@@ -3763,14 +3821,10 @@ testBtn.Activated:Connect(DIAG.safe("testBtn", function()
         add("Armado: " .. (STATE.armed and "sim" or "NAO") .. "   LINK: " .. tostring(STATE.link))
         add(string.format("Executor: request=%s websocket=%s clipboard=%s writefile=%s",
             tostring(requestFn ~= nil), tostring(wsConnect ~= nil), tostring(setclipboard ~= nil), tostring(writefile ~= nil)))
-        if code ~= 0 then
-            add(string.format("GET /health -> HTTP %d em %d ms", code, ms))
-            add("Corpo: " .. body:sub(1, 400))
-        else
-            add(string.format("GET /health -> FALHOU em %d ms: %s", ms, tostring(errText)))
-        end
-        add("Ultimos eventos:")
-        for i = math.max(1, #STATE.logs - 7), #STATE.logs do add("  " .. tostring(STATE.logs[i])) end
+        add("GET " .. base.http .. "/health -> " .. show(main))
+        if main.code ~= 0 then add("Corpo: " .. main.body:sub(1, 400)) end
+        if loop then add("GET http://127.0.0.1:" .. portText() .. "/health (neste aparelho) -> " .. show(loop)) end
+        add("GET https://www.google.com/generate_204 (internet do executor) -> " .. show(net))
         add("")
         add(DIAG.buildReport())
         local report = table.concat(L, "\n")
