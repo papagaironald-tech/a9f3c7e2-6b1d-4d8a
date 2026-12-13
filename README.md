@@ -3163,9 +3163,8 @@ local function securityModes()
     return table.concat(m, " + ")
 end
 
--- Texto copiado: instrucoes passo a passo para a IA + o codigo da ponte.
--- O guia completo (ferramentas, permissoes, regras) vem do proprio servidor
--- no initialize do MCP.
+-- Texto copiado: instrucoes passo a passo para a IA (+ o codigo da ponte quando withCode ~= false).
+-- A versao curta (withCode == false) fica em ~2 KB, o tamanho que o Delta ja copiou com sucesso.
 local function buildAiPackage(withCode)
     local senha = (CFG.password ~= "" and CFG.password) or "<DEFINA-UMA-SENHA-NO-PAINEL>"
     local base = parseBase(effectiveUrl())
@@ -3173,85 +3172,48 @@ local function buildAiPackage(withCode)
     local host = hp:match("^([^:]+)") or ""
     local port = hp:match(":(%d+)$") or portText()
     local remote = (host ~= "" and not isLoopback(host))
+    local ver = BRIDGE_SRC:match('VERSION = "([^"]+)"') or "?"
     local L = {}
     local function add(s) L[#L + 1] = s end
-
     add("INSTRUCAO PARA A IA: conecte-se ao meu servidor MCP do Roblox (Delta Executor).")
+    add("O celular nao aceita conexao de entrada: o painel (script Luau no Delta) liga PARA uma ponte que roda do SEU lado.")
     add("")
-    add("COMO FUNCIONA: o Roblox do meu celular nao aceita conexoes de entrada. O painel")
-    add("(script Luau no Delta) liga PARA uma PONTE. Aqui a ponte roda do SEU lado e o")
-    add("celular so disca ate ela. Nada extra roda no celular.")
-    add("")
-    add("PASSO 1 - suba a ponte no seu ambiente (Python 3, so biblioteca padrao):")
-    local ver = BRIDGE_SRC:match('VERSION = "([^"]+)"') or "?"
-    add("  a) se ja houver uma ponte rodando, encerre-a primeiro:  pkill -f PONTE_MCP.py")
-    add("  b) salve o codigo da secao CODIGO DA PONTE (no fim deste texto) como PONTE_MCP.py")
-    add("  c) rode em segundo plano:")
-    add("       nohup python3 PONTE_MCP.py --token " .. senha .. " --port " .. port .. " > ponte.log 2>&1 &")
-    add("  d) confira:  curl -s http://127.0.0.1:" .. port .. "/health")
-    add("     deve trazer \"ok\":true e \"versao\":\"" .. ver .. "\". Se a versao for outra, a ponte antiga")
-    add("     ainda esta rodando: repita o passo a) e confira de novo.")
+    if withCode == false then
+        add("1) PONTE (Python 3, so biblioteca padrao). O dono anexa o arquivo PONTE_MCP.py, ou o script EXECUTAR_NO_DELTA.txt;")
+        add("   dele, extraia a ponte com:")
+        add([===[   python3 -c "s=open('EXECUTAR_NO_DELTA.txt').read();a=s.index('BRIDGE_SRC = [==[')+18;open('PONTE_MCP.py','w').write(s[a:s.index(']==]',a)])"]===])
+    else
+        add("1) PONTE (Python 3, so biblioteca padrao): salve o codigo da secao CODIGO DA PONTE (no fim) como PONTE_MCP.py.")
+    end
+    add("   Rode:  pkill -f PONTE_MCP.py; nohup python3 PONTE_MCP.py --token " .. senha .. " --port " .. port .. " > ponte.log 2>&1 &")
+    add("   Confira:  curl -s http://127.0.0.1:" .. port .. "/health   (\"versao\" deve ser \"" .. ver .. "\"; outra = ponte antiga ainda rodando)")
     add("")
     if remote then
-        add("PASSO 2 - o painel ja esta configurado para discar em " .. (base and base.http or hp) .. ".")
-        add("  Suba a ponte na maquina e porta que correspondem a esse endereco e avise o dono.")
+        add("2) URL: o painel ja esta configurado para discar em " .. (base and base.http or hp) .. ". Suba a ponte nessa maquina/porta e avise o dono.")
     else
-        add("PASSO 2 - descubra o endereco que o CELULAR alcanca e me responda com ele:")
-        add("  - Se voce tem uma funcao de expor porta com URL publica, use-a e me passe a URL https://...")
-        add("  - Tailscale (celular e voce na mesma tailnet):  tailscale ip -4")
-        add("    Se o seu tailscaled roda em modo userspace e a conexao do celular nao chegar,")
-        add("    publique a porta (comando a confirmar no seu ambiente):")
-        add("      tailscale serve --bg --tcp " .. port .. " tcp://localhost:" .. port)
-        add("  - Mesma rede Wi-Fi: o IP de LAN da sua maquina.")
-        add("  - Sem rede em comum: um tunel de SAIDA, por exemplo")
-        add("      cloudflared tunnel --url http://localhost:" .. port)
-        add("    e me passe a URL https://... que ele imprimir.")
-        add("  Responda no formato:  URL=<endereco>  (e a porta, se nao for " .. port .. ")")
-        add("  Eu colo no painel, salvo e clico em Armar servidor.")
+        add("2) URL: descubra o endereco que o CELULAR alcanca e me responda  URL=<endereco>  (eu colo no painel e armo):")
+        add("   - URL publica de porta exposta ou de tunel de SAIDA (ex.: cloudflared tunnel --url http://localhost:" .. port .. ")")
+        add("   - Tailscale: tailscale ip -4   (modo userspace: tailscale serve --bg --tcp " .. port .. " tcp://localhost:" .. port .. ")")
+        add("   - Mesma rede Wi-Fi: o IP de LAN da sua maquina")
     end
     add("")
-    add("PASSO 3 - confirme que o celular conectou (depois que eu armar):")
-    add("  curl -s http://127.0.0.1:" .. port .. "/health   -> \"painel\" deve trazer o nome do jogador.")
-    add("  \"painel\": null = o celular ainda nao chegou. O campo \"veredito\" do /health e o ponte.log dizem")
-    add("  por que (nenhum /hello = o celular nao alcanca a URL; senha diferente; painel sumiu). Repasse o")
-    add("  veredito ao dono e confira a URL/porta que voce informou e se o Tailscale ou o tunel esta de pe.")
-    add("  Peca ao dono: no painel, aba Configuracoes, botao \"Testar conexao\" copia um DIAGNOSTICO; ele cola aqui.")
+    add("3) Depois que eu armar:  curl -s http://127.0.0.1:" .. port .. "/health  -> \"painel\" traz o nome do jogador.")
+    add("   \"painel\": null = o celular nao chegou: leia o \"veredito\" do /health e o ponte.log. Peca ao dono o botao")
+    add("   \"Testar conexao\" do painel: ele copia um diagnostico para colar aqui.")
     add("")
-    add("PASSO 4 - fale MCP (JSON-RPC 2.0 por HTTP POST, sem SSE):")
-    add("  URL:    http://127.0.0.1:" .. port .. "/mcp")
-    add("  Header: Authorization: Bearer " .. senha)
-    add("  Opcional: X-Client-Name: SeuNome")
-    add("  Exemplo:")
-    add("    curl -s http://127.0.0.1:" .. port .. "/mcp -H 'Authorization: Bearer " .. senha .. "' \\")
-    add([==[         -H 'Content-Type: application/json' \]==])
-    add([==[         -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status","arguments":{}}}']==])
-    add("  Depois siga initialize.instructions / mcp://painel/guia: status {}, map_scan {depth=2, limit=400}.")
-    add("  HTTP 503 em /mcp = painel nao armado (avise o dono). Erro de senha = senha diferente.")
+    add("4) MCP: POST http://127.0.0.1:" .. port .. "/mcp  Authorization: Bearer " .. senha .. "  (JSON-RPC 2.0, sem SSE). Exemplo:")
+    add("   curl -s http://127.0.0.1:" .. port .. "/mcp -H 'Authorization: Bearer " .. senha .. "' -H 'Content-Type: application/json' \\")
+    add([==[        -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status","arguments":{}}}']==])
+    add("   Depois siga initialize.instructions. HTTP 503 = painel nao armado; erro de senha = senha diferente.")
     add("")
     add("SENHA: " .. senha)
     if CFG.lan_only or CFG.tailscale then
-        add("SEGURANCA: filtro de rede ativo (" .. securityModes() .. "); fora disso a resposta e 403.")
+        add("Filtro de rede ativo (" .. securityModes() .. "): fora dele a resposta e 403.")
     else
-        add("SEGURANCA: modo publico: qualquer IP, mas SEMPRE com a senha acima.")
+        add("Modo publico: qualquer IP, mas SEMPRE com a senha acima.")
     end
-    add("")
-    add("ALTERNATIVA (se voce nao consegue receber conexoes nem abrir tunel): o dono roda esta mesma")
-    add("ponte no celular (Termux) e voce conecta em http://IP-DO-CELULAR:" .. port .. "/mcp.")
-    add("")
-    if withCode == false then
-        add("==================== CODIGO DA PONTE ====================")
-        add("O codigo da ponte NAO veio neste texto (a area de transferencia do executor nao aceita texto grande).")
-        add("O dono vai anexar UM destes arquivos (ficam na pasta mcp_painel do Delta, no celular):")
-        add("  - PONTE_MCP.py: a ponte pronta. Salve e siga o PASSO 1 a partir do item c).")
-        add("  - PACOTE_PARA_IA.txt: este mesmo texto completo, com o codigo da ponte no fim.")
-        add("  - EXECUTAR_NO_DELTA.txt: o script do Delta. Extraia a ponte dele assim:")
-        add("python3 - <<'EOF'")
-        add('s = open("EXECUTAR_NO_DELTA.txt", encoding="utf-8").read()')
-        add('a = s.index("local BRIDGE_SRC = [==[\\n") + len("local BRIDGE_SRC = [==[\\n")')
-        add('open("PONTE_MCP.py", "w", encoding="utf-8").write(s[a:s.index("]==]", a)])')
-        add("EOF")
-        add("Depois siga os passos acima a partir do PASSO 1 item c).")
-    else
+    if withCode ~= false then
+        add("")
         add("==================== CODIGO DA PONTE (PONTE_MCP.py) ====================")
         add(BRIDGE_SRC)
         add("==================== FIM DO CODIGO DA PONTE ====================")
@@ -3426,7 +3388,7 @@ function DIAG.mask(text)
     return text
 end
 
-function DIAG.buildReport()
+function DIAG.buildFull()
     local L = {}
     local function add(s) L[#L + 1] = tostring(s) end
     add("===== RELATORIO DE ERRO - PAINEL MCP v" .. DIAG.version .. " =====")
@@ -3484,9 +3446,96 @@ function DIAG.buildReport()
     return DIAG.mask(table.concat(L, "\n"))
 end
 
+-- Relatorio COMPACTO para o clipboard (o Delta so copiou, de forma comprovada, textos de ~2,5 KB):
+-- o resumo vem primeiro, o orcamento de bytes limita o resto e o fim traz a marca FIM
+-- (se a marca nao aparecer ao colar, o texto foi cortado). O relatorio completo vai para o arquivo.
+-- mode: nil/"compacto" (~2,4 KB) ou "ultra" (~1 KB). budget: limite de bytes opcional.
+function DIAG.buildReport(mode, budget)
+    local ultra = (mode == "ultra")
+    budget = budget or (ultra and 1000 or 2400)
+    local function cut(s, n)
+        s = tostring(s):gsub("%s+", " ")
+        if #s > n then return s:sub(1, n - 3) .. "..." end
+        return s
+    end
+    local H = {}
+    local function h(s) H[#H + 1] = s end
+    h("PAINEL MCP v" .. DIAG.version .. " | " .. DIAG.try(function() return os.date("%H:%M:%S") end))
+    h(cut(DIAG.execName(), 40) .. " | " .. DIAG.try(function() return tostring(UserInputService:GetPlatform()):gsub("Enum.Platform.", "") end)
+        .. " | Roblox " .. DIAG.try(function() return version() end))
+    h("URL: " .. DIAG.try(effectiveUrl) .. " | senha: " .. ((CFG.password or "") ~= "" and "sim" or "NAO")
+        .. " | armado: " .. tostring(STATE.armed) .. " | LINK: " .. tostring(STATE.link))
+    h("/health: " .. cut(STATE.lastCheck or "(nao testado)", 150))
+    h("/hello: " .. cut(STATE.lastHello or "(nao testado)", 110))
+    h("internet: " .. cut(STATE.internet or "(nao testado)", 80))
+    local seen, shown = {}, 0
+    for i = #DIAG.errors, 1, -1 do
+        local e = DIAG.errors[i]
+        local key = e.title .. "|" .. e.detail
+        if not seen[key] and shown < (ultra and 1 or 3) then
+            seen[key] = true
+            shown = shown + 1
+            h(string.upper(e.level) .. " [" .. e.t .. "] " .. e.title .. ": " .. cut(e.detail, ultra and 130 or 240))
+        end
+    end
+    if shown == 0 then h("(nenhum erro registrado)") end
+    if not ultra then
+        local missing = {}
+        for _, c in ipairs(DIAG.caps()) do if not c[2] then missing[#missing + 1] = c[1] end end
+        h("funcoes ausentes: " .. (#missing == 0 and "nenhuma" or table.concat(missing, ", ")))
+        local fatal, warns = {}, {}
+        local okc, f1, w1 = pcall(DIAG.compat)
+        if okc then fatal, warns = f1 or {}, w1 or {} end
+        h("compat: " .. (#fatal == 0 and "ok para armar" or ("IMPEDE: " .. cut(fatal[1], 100))) .. " | avisos: " .. #warns)
+        local nS, nB = 0, 0
+        for _ in pairs(STATE.sessions or {}) do nS = nS + 1 end
+        for _ in pairs(STATE.blacklist or {}) do nB = nB + 1 end
+        h(string.format("LAN=%s TS=%s max=%s | IAs=%d black=%d | IP ponte=%s | ws=%s poll=%s",
+            tostring(CFG.lan_only), tostring(CFG.tailscale), tostring(CFG.max_ais), nS, nB, tostring(STATE.hostIp),
+            tostring(STATE.welcomed), tostring(STATE.fallback)))
+        h("copia: " .. cut(DIAG.lastCopy or "-", 90))
+    end
+    local head = DIAG.mask(table.concat(H, "\n"))
+    local room = budget - #head - 40
+    local lines, reps = {}, {}
+    local lastNorm
+    local seenCopy = false
+    for i = #STATE.logs, 1, -1 do
+        local raw = STATE.logs[i]
+        local isCopy = raw:find("Copia: ", 1, true) ~= nil
+        if not (isCopy and seenCopy) then
+            if isCopy then seenCopy = true end
+            -- linhas repetidas (mesmo texto, so muda hora e numeros) viram uma linha com (xN)
+            local norm = (raw:gsub("^%[[%d:]+%] ", ""))
+            norm = (norm:gsub("%d+", "#"))
+            if norm == lastNorm and #lines > 0 then
+                reps[#lines] = reps[#lines] + 1
+            else
+                lastNorm = norm
+                local ln = cut(raw, 105)
+                if room - (#ln + 7) < 0 or #lines >= (ultra and 4 or 40) then break end
+                room = room - (#ln + 7)
+                lines[#lines + 1] = ln
+                reps[#lines] = 1
+            end
+        end
+    end
+    local out = { head }
+    if #lines > 0 then
+        out[#out + 1] = "-- ultimos eventos --"
+        for i = #lines, 1, -1 do
+            out[#out + 1] = DIAG.mask(lines[i]) .. (reps[i] > 1 and (" (x" .. reps[i] .. ")") or "")
+        end
+    end
+    out[#out + 1] = "FIM"
+    local text = table.concat(out, "\n")
+    if #text > budget then text = text:sub(1, budget - 5) .. "\nFIM" end
+    return text
+end
+
 function DIAG.save()
     if not writefile then return false end
-    local ok, report = pcall(DIAG.buildReport)
+    local ok, report = pcall(DIAG.buildFull)
     if not ok then return false end
     DIAG.lastReport = report
     pcall(function()
@@ -3507,7 +3556,7 @@ function DIAG.copyText(text, label, alt, prefix, suffix)
         say(label .. " copiado (" .. tostring(via) .. "). " .. (suffix or "Cole no chat."))
         return "ok", via, st
     end
-    if st == "truncado" and alt then
+    if (st == "truncado" or st == "falhou") and alt then
         local ok2, via2, st2 = writeClipboard(alt)
         DIAG.lastCopy = DIAG.lastCopy .. " | versao curta: " .. tostring(st2)
         if ok2 and st2 ~= "truncado" then
@@ -3536,7 +3585,7 @@ local errFrame = mk("Frame", {
     BackgroundColor3 = C.dangerBg,
     BorderSizePixel = 0,
     Visible = false,
-    ZIndex = 95,
+    ZIndex = 99,
 }, gui)
 corner(errFrame, 10)
 local errStroke = stroke(errFrame, C.danger, 0.1, 1.5)
@@ -3545,7 +3594,7 @@ local errBar = mk("Frame", {
     Size = UDim2.fromOffset(4, 90),
     BackgroundColor3 = C.danger,
     BorderSizePixel = 0,
-    ZIndex = 96,
+    ZIndex = 100,
 }, errFrame)
 corner(errBar, 2)
 local errTitle = mk("TextLabel", {
@@ -3558,7 +3607,7 @@ local errTitle = mk("TextLabel", {
     TextSize = 13,
     TextXAlignment = Enum.TextXAlignment.Left,
     TextTruncate = Enum.TextTruncate.AtEnd,
-    ZIndex = 96,
+    ZIndex = 100,
 }, errFrame)
 local errMsg = mk("TextLabel", {
     Position = UDim2.fromOffset(16, 26),
@@ -3571,10 +3620,10 @@ local errMsg = mk("TextLabel", {
     TextWrapped = true,
     TextXAlignment = Enum.TextXAlignment.Left,
     TextYAlignment = Enum.TextYAlignment.Top,
-    ZIndex = 96,
+    ZIndex = 100,
 }, errFrame)
-local errCloseBtn = button(errFrame, "Fechar", errW - 16 - 130 - 8 - 100, 74, 100, 26, C.field, C.text)
-local errCopyBtn = button(errFrame, "Copiar log", errW - 16 - 130, 74, 130, 26, C.danger, C.ink)
+local errCloseBtn = button(errFrame, "Fechar", errW - 16 - 190 - 8 - 90, 74, 90, 26, C.field, C.text)
+local errCopyBtn = button(errFrame, "Copiar log", errW - 16 - 190, 74, 190, 26, C.danger, C.ink)
 
 function DIAG.show(entry)
     local aviso = entry.level == "aviso"
@@ -3594,20 +3643,39 @@ function DIAG.show(entry)
     end)
 end
 
+local function keepBanner()
+    DIAG.token = (DIAG.token or 0) + 1
+    local my = DIAG.token
+    task.delay(10, function()
+        if DIAG.token == my and errFrame.Parent then errFrame.Visible = false end
+    end)
+end
+
 function DIAG.copyReport()
-    local okb, report = pcall(DIAG.buildReport)
+    -- segundo toque logo depois de copiar = "nao colou": mostra o texto para copiar na mao
+    if DIAG.copiedAt and os.clock() - DIAG.copiedAt < 20 then
+        DIAG.copiedAt = nil
+        local okb, rep = pcall(DIAG.buildReport, "compacto")
+        pcall(openClipWindow, okb and rep or "(falha ao montar o relatorio)")
+        toast("Janela aberta: segure o texto > Selecionar tudo > Copiar. O log completo esta em mcp_painel/ultimo_erro.txt")
+        errCopyBtn.Text = "Copiar log"
+        keepBanner()
+        return
+    end
+    local okb, report = pcall(DIAG.buildReport, "compacto")
     if not okb then report = "Falha ao montar o relatorio: " .. tostring(report) end
+    local oku, alt = pcall(DIAG.buildReport, "ultra")
     DIAG.lastReport = report
     pcall(DIAG.save)
-    local result = DIAG.copyText(report, "Log")
+    local result = DIAG.copyText(report, "Log", oku and alt or nil)
     if result ~= "janela" then
-        errCopyBtn.Text = "Log copiado!"
-        DIAG.token = (DIAG.token or 0) + 1     -- mantem a notificacao ate o usuario fechar? nao: renova 10 s
-        local my = DIAG.token
-        task.delay(10, function()
-            if DIAG.token == my and errFrame.Parent then errFrame.Visible = false end
+        DIAG.copiedAt = os.clock()
+        errCopyBtn.Text = "Copiado! Nao colou? Toque"
+        task.delay(20, function()
+            if errCopyBtn.Parent and errCopyBtn.Text == "Copiado! Nao colou? Toque" then errCopyBtn.Text = "Copiar log" end
         end)
     end
+    keepBanner()
 end
 
 errCloseBtn.Activated:Connect(DIAG.safe("errCloseBtn", function()
@@ -3826,7 +3894,7 @@ testBtn.Activated:Connect(DIAG.safe("testBtn", function()
         if loop then add("GET http://127.0.0.1:" .. portText() .. "/health (neste aparelho) -> " .. show(loop)) end
         add("GET https://www.google.com/generate_204 (internet do executor) -> " .. show(net))
         add("")
-        add(DIAG.buildReport())
+        add(DIAG.buildReport("compacto", 1500))
         local report = table.concat(L, "\n")
         DIAG.copyText(report, "Diagnostico", nil, short)
         testBtn.Text = old
